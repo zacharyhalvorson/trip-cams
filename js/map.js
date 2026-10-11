@@ -15,10 +15,13 @@ const TripMap = (() => {
   let isSatellite = false;
   let trafficLines = []; // layered polylines for traffic coloring
 
-  const TILE_LIGHT = 'https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png';
-  const TILE_DARK = 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png';
+  // CARTO basemaps now require an API key (tiles render an "API KEY REQUIRED"
+  // watermark without one). Esri's gray canvas basemaps are keyless; native
+  // tiles stop at zoom 16, so Leaflet upscales beyond that.
+  const TILE_LIGHT = 'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}';
+  const TILE_DARK = 'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}';
   const TILE_SATELLITE = 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}';
-  const TILE_ATTR = '&copy; <a href="https://www.openstreetmap.org/copyright">OSM</a> &copy; <a href="https://carto.com/">CARTO</a>';
+  const TILE_ATTR = '&copy; <a href="https://www.esri.com/">Esri</a>, HERE, Garmin, &copy; <a href="https://www.openstreetmap.org/copyright">OSM</a> contributors';
   const TILE_SAT_ATTR = '&copy; Esri &mdash; Source: Esri, Maxar, Earthstar Geographics';
 
   function isDarkMode() {
@@ -34,7 +37,7 @@ const TripMap = (() => {
     tileLayer = L.tileLayer(isDarkMode() ? TILE_DARK : TILE_LIGHT, {
       attribution: TILE_ATTR,
       maxZoom: 18,
-      subdomains: 'abcd',
+      maxNativeZoom: 16,
     }).addTo(map);
 
     // Switch tiles when color scheme changes
@@ -536,11 +539,11 @@ const TripMap = (() => {
   function toggleSatellite() {
     isSatellite = !isSatellite;
     if (isSatellite) {
+      tileLayer.options.maxNativeZoom = 18; // imagery is available well past the canvas limit
       tileLayer.setUrl(TILE_SATELLITE);
-      tileLayer.options.subdomains = 'abc';
     } else {
+      tileLayer.options.maxNativeZoom = 16;
       tileLayer.setUrl(isDarkMode() ? TILE_DARK : TILE_LIGHT);
-      tileLayer.options.subdomains = 'abcd';
     }
     return isSatellite;
   }

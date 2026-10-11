@@ -5,15 +5,40 @@
 const API = (() => {
   // Self-hosted Cloudflare Worker proxy (deploy cors-proxy/ to your account)
   // Set to your worker URL, e.g. 'https://trip-cams-cors.<you>.workers.dev'
-  const SELF_PROXY = 'https://trip-cams-cors.road-trip-cameras-app.workers.dev';
+  // Dev override: localStorage.setItem('tripcams_proxy_override', 'http://localhost:8787')
+  // points the app at a local `npx wrangler dev` instance of cors-proxy/.
+  const SELF_PROXY = (() => {
+    try {
+      const override = localStorage.getItem('tripcams_proxy_override');
+      if (override) return override.replace(/\/$/, '');
+    } catch (e) { /* ignore */ }
+    return 'https://trip-cams-cors.road-trip-cameras-app.workers.dev';
+  })();
 
+  // Only the self-hosted worker is used. The public proxies this app once fell
+  // back to are no longer usable from the browser (corsproxy.io requires an API
+  // key, corsfix requires per-domain registration, allorigins is down), and
+  // each one added seconds of timeouts before the bundled fallback kicked in.
+  // The target is passed as an encoded `url` param so Cloudflare's URL
+  // normalization can't alter percent-encoding inside the target's query.
   const CORS_PROXIES = [
-    // Self-hosted proxy is first when configured — most reliable, no rate limits
-    ...(SELF_PROXY ? [url => `${SELF_PROXY}/?${url}`] : []),
-    url => `https://proxy.corsfix.com/?${url}`,
-    url => `https://corsproxy.io/?url=${encodeURIComponent(url)}`,
-    url => `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`,
+    ...(SELF_PROXY ? [url => `${SELF_PROXY}/?url=${encodeURIComponent(url)}`] : []),
   ];
+
+  function isSelfProxyUrl(url) {
+    return !!SELF_PROXY && typeof url === 'string' && url.startsWith(SELF_PROXY);
+  }
+
+  // IBI 511's public API (/api/v2/get/cameras, /api/v2/get/event) now requires
+  // a per-site API key. The worker exposes each site's keyless list endpoints
+  // in the same v2 shape (see cors-proxy/src/index.js), so the normalizers are
+  // unchanged. Returns null for non-IBI URLs or when no worker is configured.
+  function ibiAggregateUrl(apiUrl, kind) {
+    if (!SELF_PROXY || !apiUrl) return null;
+    const m = /^https:\/\/([^/]+)\/api\/v2\/get\/(cameras|event)$/.exec(apiUrl);
+    if (!m) return null;
+    return `${SELF_PROXY}/ibi/${kind}?host=${encodeURIComponent(m[1])}`;
+  }
 
   // ── Camera API Registry ────────────────────────────────────────
   // Each entry: { url, normalizer, country, needsProxy }
@@ -277,7 +302,7 @@ const API = (() => {
       const entry = INCIDENT_REGISTRY[region];
       if (!entry) return;
       try {
-        const raw = await fetchWithRetry(entry.url);
+        const raw = await fetchIncidentSource(entry.url);
         incidents.push(...normalizeEvents(raw, region, INCIDENT_FORMAT[region] || 'ibi'));
       } catch (e) {
         // Silent fail — no incidents for this region
@@ -289,6 +314,17 @@ const API = (() => {
 
   function hasIncidentRegion(code) {
     return code in INCIDENT_REGISTRY;
+  }
+
+  // IBI 511 incidents: worker aggregate first, then the (keyed) public API
+  async function fetchIncidentSource(url) {
+    const ibiUrl = ibiAggregateUrl(url, 'events');
+    if (ibiUrl) {
+      try {
+        return await fetchDirect(ibiUrl);
+      } catch (e) { /* fall through to the public API */ }
+    }
+    return fetchWithRetry(url);
   }
 
   // California district endpoints and their approximate bounding boxes
@@ -377,7 +413,9 @@ const API = (() => {
 
   async function fetchDirect(url, options = {}) {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), getTimeouts().direct);
+    // Worker aggregate routes fan out to several upstream pages; give them the proxy budget
+    const ms = isSelfProxyUrl(url) ? getTimeouts().proxy : getTimeouts().direct;
+    const timeout = setTimeout(() => controller.abort(), ms);
     try {
       const resp = await fetch(url, { ...options, signal: controller.signal });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
@@ -393,11 +431,24 @@ const API = (() => {
     const timeout = setTimeout(() => controller.abort(), getTimeouts().proxy);
     try {
       const resp = await fetch(proxied, { ...options, signal: controller.signal });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      if (!resp.ok) {
+        const err = new Error(`HTTP ${resp.status}`);
+        err.status = resp.status;
+        throw err;
+      }
       return await parseJSON(resp);
     } finally {
       clearTimeout(timeout);
     }
+  }
+
+  // True when the proxy itself is unreachable or rejected us. An upstream
+  // error relayed by the proxy (e.g. a 400 from a DOT API) says nothing about
+  // the proxy and must not disable it for every other region this session.
+  function isProxyFailure(err) {
+    if (!err) return false;
+    if (err.name === 'AbortError' || err instanceof TypeError) return true;
+    return [401, 403, 429].includes(err.status);
   }
 
   async function fetchFallback(region) {
@@ -419,8 +470,8 @@ const API = (() => {
         if (_failedProxies.has(i)) continue;
         try {
           return await fetchViaProxy(url, CORS_PROXIES[i]);
-        } catch (_) {
-          _failedProxies.add(i);
+        } catch (err) {
+          if (isProxyFailure(err)) _failedProxies.add(i);
         }
       }
       throw e;
@@ -506,6 +557,13 @@ const API = (() => {
       return fetchCalifornia(normalizer, _currentRouteGeometry);
     }
 
+    // IBI 511: keyless aggregate via the worker first, then the public API
+    // (which only works if a key is ever configured upstream)
+    const ibiUrl = ibiAggregateUrl(entry.url, 'cameras');
+    if (ibiUrl) {
+      return fetchRegionMultiUrl(region, [ibiUrl, entry.url], normalizer);
+    }
+
     // Support entries with multiple fallback URLs
     if (entry.urls) {
       return fetchRegionMultiUrl(region, entry.urls, normalizer);
@@ -533,6 +591,7 @@ const API = (() => {
     for (let i = 0; i < CORS_PROXIES.length; i++) {
       const proxyFn = CORS_PROXIES[i];
       for (const url of urls) {
+        if (isSelfProxyUrl(url)) continue; // already a worker URL; nothing to proxy
         try {
           const data = await fetchViaProxy(url, proxyFn);
           if (data) return data;

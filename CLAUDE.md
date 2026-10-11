@@ -79,5 +79,5 @@ The bottom sheet is a custom implementation (not `.sheet()`) specifically so tha
 
 ## Shared External Dependencies
 
-- **Camera APIs**: 55+ DOT APIs — IBI 511 (AB, SK, MB, ON, NB, NS, PE, NL, YT + all 50 US state codes registered), DriveBC, WSDOT, Caltrans (12 districts), ArcGIS (OR, WY, KY, DE), custom (MD, OH, ND, QC). Some US states use non-IBI platforms and may not respond to the IBI endpoint — the app degrades gracefully. Web uses corsproxy.io for CORS; iOS fetches directly.
+- **Camera APIs**: 55+ DOT APIs — IBI 511 (AB, SK, MB, ON, NB, NS, PE, NL, YT + all 50 US state codes registered), DriveBC, WSDOT, Caltrans (12 districts), ArcGIS (OR, WY, KY, DE), custom (MD, OH, ND, QC). Some US states use non-IBI platforms and may not respond to the IBI endpoint — the app degrades gracefully. **IBI 511's public `/api/v2/get/*` endpoints now require a per-site API key**; both apps instead call the Cloudflare Worker's `/ibi/cameras?host=` and `/ibi/events?host=` routes, which page through each site's keyless `/List/GetData/*` endpoints and return the v2 shape. Web routes all cross-origin fetches through the worker (`cors-proxy/`, deploy with `npx wrangler deploy`; its origin allowlist must include the live domain); iOS fetches directly except for IBI regions.
 - **OSRM**: Road geometry for route polylines

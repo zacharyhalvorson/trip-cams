@@ -2,7 +2,7 @@
    sw.js — Service Worker with tiered caching strategies
    ============================================================= */
 
-const CACHE_NAME = 'tripcams-v42';
+const CACHE_NAME = 'tripcams-v43';
 const STATIC_ASSETS = [
   './',
   'index.html',
@@ -40,7 +40,8 @@ const TILE_CACHE_LIMIT = 500;
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME).then(async (cache) => {
-      await cache.addAll(STATIC_ASSETS);
+      // Bypass the HTTP cache so a CACHE_NAME bump never precaches stale JS
+      await cache.addAll(STATIC_ASSETS.map(url => new Request(url, { cache: 'reload' })));
       // CDN assets — best effort, fetch in parallel
       await Promise.allSettled(CDN_ASSETS.map(url => cache.add(url)));
     })
@@ -121,10 +122,11 @@ async function networkFirstWithCache(request, cacheName, maxAge) {
     }
     return response;
   } catch (e) {
+    console.warn('[sw] network-first fetch failed:', request.url, e && e.message);
     const cache = await caches.open(cacheName);
     const cached = await cache.match(request);
     if (cached) return cached;
-    return new Response(JSON.stringify({ error: 'offline' }), {
+    return new Response(JSON.stringify({ error: 'offline', detail: String(e && e.message || e) }), {
       status: 503,
       headers: { 'Content-Type': 'application/json' },
     });
@@ -184,7 +186,10 @@ async function staleWhileRevalidate(request) {
 
 function isApiRequest(url) {
   const host = url.hostname.toLowerCase();
-  return host.endsWith('.workers.dev') ||
+  // Local `wrangler dev` instance of the proxy (see tripcams_proxy_override in api.js)
+  const isLocalProxy = (host === 'localhost' || host === '127.0.0.1') && url.origin !== self.location.origin;
+  return isLocalProxy ||
+    host.endsWith('.workers.dev') ||
     host === 'corsproxy.io' ||
     host === 'api.allorigins.win' ||
     host === 'proxy.corsfix.com' ||
@@ -245,7 +250,8 @@ function isCameraImage(url) {
 
 function isMapTile(url) {
   const host = url.hostname.toLowerCase();
-  return host.includes('basemaps.cartocdn.com') ||
+  return host.includes('server.arcgisonline.com') ||
+    host.includes('basemaps.cartocdn.com') ||
     host.includes('tile.openstreetmap.org') ||
     host.includes('tiles.stadiamaps.com') ||
     (host.includes('unpkg.com') && url.pathname.includes('leaflet') && url.pathname.endsWith('.png'));
