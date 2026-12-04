@@ -20,7 +20,14 @@ const TripWeather = (() => {
       const response = await fetch(`${PROXY}?url=${encodeURIComponent(url)}`, options);
       if (response.ok || response.status === 429 || response.status === 503 || options.signal.aborted) return response;
     } catch (error) { if (options.signal.aborted) throw error; }
-    return fetch(url, options);
+    const direct=new URL(url);
+    if(direct.searchParams.get('styles')==='tripcams-precip-v2'){
+      // The custom name belongs to our relay. GeoMet needs the actual SLD
+      // when a weak connection forces the direct-service fallback.
+      direct.searchParams.set('styles','');
+      direct.searchParams.set('SLD_BODY',WeatherPalette.sld(direct.searchParams.get('layers')));
+    }
+    return fetch(direct.href, options);
   }
 
   function timesFromDimension(value) {
@@ -303,15 +310,42 @@ const TripWeather = (() => {
     const image=await decoded(data,signal),canvas=document.createElement('canvas');
     canvas.width=area.forecast.width;canvas.height=area.forecast.height;
     const ctx=canvas.getContext('2d',{willReadFrequently:true});ctx.drawImage(image,0,0);
-    const pixels=ctx.getImageData(0,0,canvas.width,canvas.height);WeatherPalette.clearDry(pixels.data);ctx.putImageData(pixels,0,0);
+    const pixels=ctx.getImageData(0,0,canvas.width,canvas.height);
+    const coverage=WeatherPalette.forecastCoverage(pixels.data);
+    WeatherPalette.clearDry(pixels.data);ctx.putImageData(pixels,0,0);
     const blob=await new Promise(resolve=>canvas.toBlob(resolve,'image/png'));if(!blob)throw new Error('Forecast render failed');
-    return {blob,bounds:area.bounds};
+    let maskBlob=null;
+    if(coverage.missing){pixels.data.set(coverage.data);ctx.putImageData(pixels,0,0);maskBlob=await new Promise(resolve=>canvas.toBlob(resolve,'image/png'));if(!maskBlob)throw new Error('Forecast coverage render failed');}
+    return {blob,maskBlob,bounds:area.bounds};
+  }
+  function forecastHatching(map){
+    let element=null,url=null,bounds=null;
+    function position(){
+      if(!element||!bounds)return;
+      const nw=map.latLngToContainerPoint([bounds[1][0],bounds[0][1]]);
+      const se=map.latLngToContainerPoint([bounds[0][0],bounds[1][1]]);
+      // The mask follows geography, while CSS draws thin lines in screen
+      // pixels. Zooming never turns a small raster stripe into a giant band.
+      element.style.maskSize=element.style.webkitMaskSize=`${se.x-nw.x}px ${se.y-nw.y}px`;
+      element.style.maskPosition=element.style.webkitMaskPosition=`${nw.x}px ${nw.y}px`;
+    }
+    function clear(){element?.remove();element=null;bounds=null;if(url)URL.revokeObjectURL(url);url=null;}
+    function show(image){
+      clear();if(!image?.maskBlob||!map.getContainer)return;
+      url=URL.createObjectURL(image.maskBlob);bounds=image.bounds;
+      element=document.createElement('div');element.className='weather-forecast-hatching';element.setAttribute('aria-hidden','true');
+      element.style.maskImage=element.style.webkitMaskImage=`url("${url}")`;
+      map.getContainer().appendChild(element);position();
+    }
+    map.on('move zoom resize',position);
+    return {show,clear};
   }
   function init(map,options={}) {
     const el=id=>document.getElementById(id);
     const button=el('weatherToggle'),panel=el('weatherPanel'),slider=el('weatherTime'),stamp=el('weatherStamp'),status=el('weatherStatus');
     const play=el('weatherPlay'),info=el('weatherInfo'),popover=el('weatherPopover'),credit=el('weatherCredit'),ticks=el('weatherTicks');
     const rangeButtons=[el('weatherRange1'),el('weatherRange12')];
+    const hatching=forecastHatching(map),availability=el('weatherAvailability');
     const store=options.store||new Store();
     const pane=map.createPane('weather');pane.style.zIndex='350';pane.style.pointerEvents='none';
     const loader=options.loader||{
@@ -387,6 +421,7 @@ const TripWeather = (() => {
           if(!active()||v!==viewVersion||version!==selectionVersion)throw new Error('Superseded');
           while(layers.length){const old=layers.pop();old.layer.remove();URL.revokeObjectURL(old.url);}
           layers.push({layer,url});layer.setOpacity(.76);shown=frame;
+          hatching.show(frame.mode==='radar'?null:image);availability.hidden=frame.mode==='radar'||!image.maskBlob;
         } catch(error){layer.remove();URL.revokeObjectURL(url);throw error;}
         if(coverage)coverage.layer.setOpacity(frame.mode==='radar'?.38:0);
         stamp.textContent=frame.mode==='radar'?'Precipitation':'Forecast';
@@ -433,7 +468,7 @@ const TripWeather = (() => {
       const localSession=session,v=viewVersion,signal=viewController.signal;
       try {
         const result=await (radarTask||=loader.radar(session.signal));if(!active()||v!==viewVersion||localSession!==session)return;
-        radar=result;updateFrames();const initial=shown?nearestFrame(frames,shown.time):radar.at(-1);await display(initial);pump();
+        radar=result;updateFrames();const initial=requestedTime!==null?nearestFrame(frames,requestedTime):shown?nearestFrame(frames,shown.time):radar.at(-1);await display(initial);pump();
         // Coverage is useful context, but never blocks the first radar frame.
         const localArea=area;
         if(loader.coverage&&!coverage)loader.coverage(initial,localArea,signal).then(image=>{
@@ -459,7 +494,7 @@ const TripWeather = (() => {
       ready.clear();pending.clear();shown=null;radarTask=forecastTask=null;
       while(layers.length){const item=layers.pop();item.layer.remove();URL.revokeObjectURL(item.url);}
       coverage?.layer.remove();if(coverage)URL.revokeObjectURL(coverage.url);coverage=null;area=null;
-      closeInfo();emit();
+      hatching.clear();availability.hidden=true;closeInfo();emit();
     }
     button.addEventListener('click',()=>{
       enabled=!enabled;button.classList.toggle('active',enabled);button.setAttribute('aria-pressed',String(enabled));panel.hidden=!enabled;
@@ -485,6 +520,6 @@ const TripWeather = (() => {
     window.addEventListener('online',()=>{if(active()){radarTask=forecastTask=null;loadRadar();loadForecast();}});
     updatePlay();
   }
-  return {init,Store,parseCapabilities,timesFromDimension,buildFrames,viewport,imageURL,capabilitiesURL,parseRadarManifest,radarArea,timeline,nearestFrame};
+  return {init,weatherFetch,forecastHatching,Store,parseCapabilities,timesFromDimension,buildFrames,viewport,imageURL,capabilitiesURL,parseRadarManifest,radarArea,timeline,nearestFrame};
 })();
 if(typeof module!=='undefined')module.exports=TripWeather;

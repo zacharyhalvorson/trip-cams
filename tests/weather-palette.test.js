@@ -11,3 +11,11 @@ test('radar uses the documented palette, excludes unknown pixels, and retains pr
   assert.equal(pixels[3],255);assert.equal(pixels[7],0);assert.equal(pixels[11],255);assert.notDeepEqual([...pixels.slice(0,3)],[0,163,224]);
   assert.deepEqual(Palette.color(0),[0,0,0,0]);
 });
+
+test('forecast coverage distinguishes missing pixels from dry and rainy forecasts',()=>{
+  const source=new Uint8ClampedArray([0,0,0,0,1,2,3,255,43,149,242,255]);
+  const mask=Palette.forecastCoverage(source);assert.equal(mask.missing,true);
+  assert.deepEqual([...mask.data],[255,255,255,255,0,0,0,0,0,0,0,0]);
+  assert.equal(source[7],255);Palette.clearDry(source);assert.equal(source[7],0);
+  assert.equal(Palette.forecastCoverage(new Uint8ClampedArray([1,2,3,255,43,149,242,255])).missing,false);
+});

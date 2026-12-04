@@ -220,3 +220,40 @@ test('radar tile budget caps new network requests while cached frames remain reu
   await store.queue;await assert.rejects(store.request('https://tilecache.rainviewer.com/81.png',signal),/budget/);
   assert.ok((await store.request('https://tilecache.rainviewer.com/79.png',signal)).saved);assert.equal(calls,80);
 });
+
+test('forecast no-data hatching follows map coordinates and releases its mask on clear',()=>{
+  const urls=new Set(),children=[],events={};let scale=10;
+  const ctx=vm.createContext({URL:{createObjectURL(){urls.add('blob:mask');return'blob:mask';},revokeObjectURL:u=>urls.delete(u)},
+    document:{createElement:()=>({style:{},setAttribute(){},remove(){this.removed=true;}})}});
+  vm.runInContext(fs.readFileSync(require.resolve('../js/weather.js'),'utf8')+'\nthis.weather=TripWeather;',ctx);
+  const map={on(names,fn){for(const name of names.split(' '))events[name]=fn;},getContainer:()=>({appendChild:e=>children.push(e)}),
+    latLngToContainerPoint:([lat,lon])=>({x:lon*scale,y:-lat*scale})};
+  const hatching=ctx.weather.forecastHatching(map);
+  hatching.show({maskBlob:new Blob(['mask']),bounds:[[45,-120],[55,-100]]});
+  assert.equal(children[0].style.maskSize,'200px 100px');assert.equal(children[0].style.maskPosition,'-1200px -550px');
+  scale=20;events.zoom();assert.equal(children[0].style.maskSize,'400px 200px');
+  hatching.clear();assert.equal(children[0].removed,true);assert.equal(urls.size,0);events.move();
+});
+test('forecast availability note appears for no-data and disappears on return to observations',async()=>{
+  const f=fixture({asset:async(frame,area)=>({blob:new Blob(['png']),maskBlob:frame.mode==='radar'?null:new Blob(['mask']),bounds:area.bounds})});
+  f.click('weatherToggle');await f.flush();assert.equal(f.e('weatherAvailability').hidden,true);
+  f.e('weatherTime').value=String(Date.parse('2026-12-04T17:20Z'));f.e('weatherTime').listeners.input();await f.flush();
+  assert.equal(f.e('weatherAvailability').hidden,false);f.click('weatherNow');await f.flush();assert.equal(f.e('weatherAvailability').hidden,true);
+  f.click('weatherToggle');assert.equal(f.e('weatherAvailability').hidden,true);
+});
+
+test('direct forecast fallback sends the actual style instead of the relay-only style name',async()=>{
+  const urls=[];
+  const ctx=vm.createContext({URL,URLSearchParams,WeatherPalette:require('../js/weather-palette.js'),
+    fetch:async url=>{urls.push(url);return urls.length===1?new Response('relay unavailable',{status:502}):png();}});
+  vm.runInContext(fs.readFileSync(require.resolve('../js/weather.js'),'utf8')+'\nthis.weather=TripWeather;',ctx);
+  const target=Weather.imageURL({mode:'hour',time:Date.now(),reference:'2026-12-04T18:48:00Z'},{bbox:'0,0,100,100',width:256,height:256});
+  const response=await ctx.weather.weatherFetch(target,{signal:new AbortController().signal});assert.equal(response.status,200);
+  assert.equal(urls.length,2);const direct=new URL(urls[1]);assert.equal(direct.hostname,'geo.weather.gc.ca');assert.equal(direct.searchParams.get('styles'),'');assert.match(direct.searchParams.get('SLD_BODY'),/StyledLayerDescriptor/);
+});
+
+test('late radar metadata cannot replace a forecast the user has already selected',async()=>{
+  let resolve;const f=fixture({radar:()=>new Promise(r=>resolve=r)});f.click('weatherToggle');await f.flush();
+  f.e('weatherTime').value=String(Date.parse('2026-12-04T17:20Z'));f.e('weatherTime').listeners.input();await f.flush();assert.equal(f.emitted.at(-1).forecast,true);
+  resolve(f.frames);await f.flush();assert.equal(f.emitted.at(-1).forecast,true);f.click('weatherToggle');
+});

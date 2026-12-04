@@ -22,6 +22,13 @@ const WeatherPalette = (() => {
     }
     return data;
   }
+  function forecastCoverage(data){
+    // Transparent source pixels are no-data. The opaque dry sentinel is a
+    // valid zero-rain forecast and must never be classified as unavailable.
+    const mask=new Uint8ClampedArray(data.length);let missing=false;
+    for(let i=0;i<data.length;i+=4)if(data[i+3]===0){mask[i]=mask[i+1]=mask[i+2]=mask[i+3]=255;missing=true;}
+    return {data:mask,missing};
+  }
   function clearDry(data){
     // MapServer ignores per-entry SLD opacity. A reserved RGB marks only the
     // zero-rain class, so clear pixels remain transparent on either base map.
@@ -33,6 +40,6 @@ const WeatherPalette = (() => {
     const entries=stops.map(([q,rgb])=>`<ColorMapEntry color="#${(q===0?[1,2,3]:rgb).map(n=>n.toString(16).padStart(2,'0')).join('')}" quantity="${q/scale}"/>`).join('');
     return `<StyledLayerDescriptor version="1.0.0" xmlns="http://www.opengis.net/sld"><NamedLayer><Name>${layer}</Name><UserStyle><Name>tripcams-precip-v2</Name><IsDefault>1</IsDefault><FeatureTypeStyle><Rule><RasterSymbolizer><Opacity>1</Opacity><ColorMap>${entries}</ColorMap></RasterSymbolizer></Rule></FeatureTypeStyle></UserStyle></NamedLayer></StyledLayerDescriptor>`;
   }
-  return {color,recolor,clearDry,sld};
+  return {color,recolor,forecastCoverage,clearDry,sld};
 })();
 if(typeof module!=='undefined')module.exports=WeatherPalette;

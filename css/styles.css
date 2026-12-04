@@ -2132,3 +2132,8 @@ button {
  .weather-panel { position:fixed;bottom:16px;right:auto;width:calc(50% - 76px); }
 }
 @media (max-width:360px) { .weather-controls { gap:4px; }.weather-panel { padding:8px; }.weather-caption strong { font-size:12px; }.weather-segments button { min-width:31px;padding:0 5px; } }
+
+/* Geographic no-data mask with a constant-width, Apple Weather style hatch. */
+.weather-forecast-hatching { position:absolute;inset:0;z-index:450;pointer-events:none;background:repeating-linear-gradient(135deg,transparent 0 4px,rgba(110,118,128,.23) 4px 5px,transparent 5px 8px);mask-repeat:no-repeat;-webkit-mask-repeat:no-repeat;mask-mode:alpha; }
+.weather-availability { margin:4px 0 0;text-align:center;color:var(--text-secondary);font-size:11px;line-height:16px; }
+.weather-availability[hidden] { display:none; }

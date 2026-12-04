@@ -104,10 +104,11 @@
         <button class="weather-info-btn" id="weatherInfo" type="button" aria-label="Precipitation information" aria-expanded="false" aria-controls="weatherPopover">ⓘ</button>
       </div>
       <div class="weather-track"><input id="weatherTime" type="range" min="0" max="0" value="0" step="60000" aria-label="Weather time" disabled><button id="weatherNow" type="button" aria-label="Return to latest radar" title="Latest radar"></button><div class="weather-ticks" id="weatherTicks" aria-hidden="true"></div></div>
+      <p class="weather-availability" id="weatherAvailability" hidden>Forecast is not available in some areas</p>
       <div class="weather-popover" id="weatherPopover" role="dialog" aria-label="Precipitation legend" hidden>
         <div class="weather-popover-heading"><strong>Precipitation</strong><button id="weatherInfoClose" type="button" aria-label="Close precipitation information">×</button></div>
         <div class="weather-legend"><div class="weather-legend-ramp"></div><div class="weather-legend-labels"><span>Extreme</span><span>Heavy</span><span>Moderate</span><span>Light</span></div></div>
-        <p>Relative intensity. The timeline moves from observed radar into forecast at Now. Gray areas may lack radar coverage; blank forecast areas may lack model data.</p>
+        <p>Relative intensity. The timeline moves from observed radar into forecast at Now. Gray areas may lack radar coverage. Diagonal lines mark areas without forecast data.</p>
         <p>Cameras with replay show the closest earlier image. Other cameras hold their latest image. Forecast camera images are held and dimmed.</p>
         <p id="weatherSourceDetail">Observed radar. Composite times may differ from individual radar scans.</p>
         <div id="weatherCredit"><a href="https://www.rainviewer.com/" target="_blank" rel="noopener">RainViewer radar</a> · <a href="https://eccc-msc.github.io/open-data/msc-data/obs_radar/readme_radar_geomet_en/" target="_blank" rel="noopener">ECCC / MSC forecast</a></div>

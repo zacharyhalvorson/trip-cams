@@ -110,8 +110,8 @@ shows a shared blue-to-yellow relative-intensity legend and source attribution.
 provides experimental radar extrapolation for 1h and hourly HRDPS rain-equivalent rates
 for 12h. Forecasts are pinned to their model run and load independently of observed radar;
 cold forecast renders can take tens of seconds. The proxy caches only validated PNGs,
-and applies a trusted shared intensity style. Gray areas may lack radar coverage; blank
-forecast areas may lack model data. These are not road-ice or precipitation-type predictions.
+and applies a trusted shared intensity style. Gray areas may lack radar coverage. Diagonal hatching marks forecast no-data pixels,
+with an availability label below the timeline; valid dry forecasts stay clear. These are not road-ice or precipitation-type predictions.
 
 Only ready frames play; scrubbing selects the nearest actual frame and pauses playback.
 Failed updates keep the previous image and its timestamp. Viewed weather has a separate
