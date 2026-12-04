@@ -60,6 +60,18 @@ function appFixture() {
     resume: refreshLocationOnResume, center: centerMap, decode: decodeStopFromHash,
     reveal: revealSheet, collapse: collapseSheet, highlight: highlightCard, gesture() { _mapGestureVersion++; },
     load: loadCameras,
+    status: updateOnlineStatus, showUpdate: _showUpdateBanner,
+    statusAction: _onStatusAction, dismissStatus: _dismissConnectionNotice,
+    setConnection(online, sources = [], savedImageAt = 0) {
+      navigator.onLine = online;
+      _cameraSources.clear();
+      sources.forEach((result, i) => _cameraSources.set(i, result));
+      _savedImageAt = savedImageAt;
+      updateOnlineStatus();
+    },
+    configureRefresh(fn) { refreshCameraData = fn; },
+    refreshCameras: refreshCameraData,
+    configureCameraRefresh(load, image) { loadCameras = load; loadListImage = image; },
     configure(api, cameras, onRender) {
       Object.assign(API, api);
       fromStop = { region: 'WA', source: 'geocode' };
@@ -76,6 +88,112 @@ function appFixture() {
 }
 
 const touch = (target, y, count = 1) => ({ target, touches: Array.from({ length: count }, () => ({ clientY: y })) });
+
+test('connection notices use the shared top bar and disappear after recovery', () => {
+  const f = appFixture(), bar = f.get('#updateBanner'), text = f.get('#statusMessage');
+  f.app.setConnection(false);
+  assert.equal(bar.classList.contains('visible'), true);
+  assert.equal(text.textContent, 'Offline · Using saved data');
+  assert.equal(f.get('#updateBtn').hidden, true);
+  assert.equal(f.get('#statusDismissBtn').hidden, false);
+  f.app.setConnection(true, [{ stale: true, data: [{ id: 'saved' }] }]);
+  assert.equal(text.textContent, 'Using saved camera data');
+  assert.equal(f.get('#updateBtn').textContent, 'Retry');
+  assert.equal(f.get('#updateBtn').hidden, false);
+  f.app.setConnection(true, [{ error: 'upstream failed' }]);
+  assert.equal(text.textContent, 'Some feeds unavailable');
+  f.app.setConnection(true, [{ stale: true, data: [], error: 'upstream failed' }]);
+  assert.equal(text.textContent, 'Some feeds unavailable', 'empty fallback must not claim saved cameras exist');
+  f.app.setConnection(true, [{ data: [] }]);
+  assert.equal(bar.classList.contains('visible'), false);
+});
+
+test('dismissed connection notice stays dismissed until the condition changes', () => {
+  const f = appFixture(), bar = f.get('#updateBanner');
+  f.app.setConnection(true, [], 123);
+  f.app.dismissStatus();
+  f.app.setConnection(true, [], 456);
+  assert.equal(bar.classList.contains('visible'), false);
+  f.app.setConnection(false);
+  assert.equal(bar.classList.contains('visible'), true);
+  f.app.dismissStatus();
+  f.app.setConnection(true);
+  f.app.setConnection(false);
+  assert.equal(bar.classList.contains('visible'), true);
+});
+
+test('app updates override dismissed connection notices and still activate the worker', async () => {
+  const f = appFixture(), sent = [];
+  f.app.setConnection(false);
+  f.app.dismissStatus();
+  f.app.showUpdate({ postMessage: message => sent.push(message.type) });
+  assert.equal(f.get('#updateBanner').classList.contains('visible'), true);
+  assert.equal(f.get('#statusMessage').textContent, 'A new version is available');
+  assert.equal(f.get('#updateBtn').textContent, 'Refresh');
+  assert.equal(f.get('#updateBtn').hidden, false);
+  assert.equal(f.get('#statusDismissBtn').hidden, true);
+  f.app.dismissStatus();
+  await f.app.statusAction();
+  assert.deepEqual(sent, ['SKIP_WAITING']);
+  f.app.status();
+  assert.equal(f.get('#updateBanner').classList.contains('visible'), false,
+    'connection events must not reopen the bar while an update activates');
+});
+
+test('retry does not reload the app, cannot overlap, and yields to an arriving update', async () => {
+  const f = appFixture(), pending = deferred(), sent = [];
+  let retries = 0;
+  f.app.configureRefresh(() => { retries++; return pending.promise; });
+  f.app.setConnection(true, [{ stale: true, data: [{ id: 'saved' }] }]);
+  const retry = f.app.statusAction();
+  assert.equal(f.get('#updateBtn').disabled, true);
+  assert.equal(f.get('#updateBtn').textContent, 'Retrying…');
+  await f.app.statusAction();
+  assert.equal(retries, 1);
+  f.app.showUpdate({ postMessage: message => sent.push(message.type) });
+  assert.equal(f.get('#updateBtn').disabled, false);
+  assert.equal(f.get('#updateBtn').textContent, 'Refresh');
+  pending.resolve();
+  await retry;
+  assert.equal(f.get('#updateBtn').textContent, 'Refresh');
+  await f.app.statusAction();
+  assert.deepEqual(sent, ['SKIP_WAITING']);
+});
+
+test('offline and dismissed notices never trigger a hidden retry', async () => {
+  const f = appFixture();
+  let retries = 0;
+  f.app.configureRefresh(async () => { retries++; });
+  f.app.setConnection(false);
+  await f.app.statusAction();
+  f.app.setConnection(true, [], 123);
+  f.app.dismissStatus();
+  await f.app.statusAction();
+  f.app.setConnection(true);
+  await f.app.statusAction();
+  assert.equal(retries, 0);
+});
+
+test('camera retry refreshes metadata and only the visible camera directions', async () => {
+  const f = appFixture(), list = f.get('#cameraList'), calls = [];
+  f.window.innerHeight = 700;
+  list.getBoundingClientRect = () => ({ top: 300, bottom: 900 });
+  const cards = [element(), element(), element()];
+  const activeImage = {}, hiddenImage = {}, overscanImage = {};
+  cards[0].dataset.page = '1';
+  cards[0].getBoundingClientRect = () => ({ top: 320, bottom: 600 });
+  cards[0].querySelectorAll = () => [
+    { querySelector: () => hiddenImage }, { querySelector: () => activeImage },
+  ];
+  cards[1].getBoundingClientRect = () => ({ top: 710, bottom: 880 });
+  cards[1].querySelector = () => overscanImage;
+  cards[2].getBoundingClientRect = () => ({ top: 100, bottom: 290 });
+  list.querySelectorAll = () => cards;
+  f.app.configureCameraRefresh(async force => calls.push(['metadata', force]),
+    (image, force) => calls.push([image, force]));
+  await f.app.refreshCameras();
+  assert.deepEqual(calls, [['metadata', true], [activeImage, true]]);
+});
 
 test('camera focus scrolls only its list and keeps the page behind Safari stationary', () => {
   const f = appFixture(), list = f.get('#cameraList'), card = element();

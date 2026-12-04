@@ -1496,37 +1496,7 @@ button {
 
 
 /* =============================================================
-   Offline Banner
-   ============================================================= */
-
-.offline-banner {
-  visibility: hidden;
-  position: fixed;
-  bottom: 0;
-  left: 0;
-  right: 0;
-  z-index: 3000;
-  padding: 10px 16px;
-  padding-bottom: calc(10px + var(--safe-bottom));
-  background: #dc2626;
-  color: white;
-  font-size: 13px;
-  font-weight: 600;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  transform: translateY(100%);
-  transition: transform var(--duration) var(--spring);
-}
-
-.offline-banner.visible {
-  visibility: visible;
-  transform: translateY(0);
-}
-
-/* =============================================================
-   Update Banner
+   Shared Status Bar
    ============================================================= */
 
 .update-banner {
@@ -1555,7 +1525,8 @@ button {
 }
 
 .update-banner-text {
-  white-space: nowrap;
+  min-width: 0;
+  line-height: 1.35;
 }
 
 .update-banner-btn {
@@ -1579,6 +1550,22 @@ button {
 .update-banner-btn:active {
   background: rgba(255, 255, 255, 0.45);
 }
+
+.status-dismiss-btn {
+  flex-shrink: 0;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  border: 0;
+  border-radius: 50%;
+  font: 26px/1 var(--font);
+  cursor: pointer;
+}
+
+.status-dismiss-btn:hover { background: rgba(255, 255, 255, 0.2); }
+.update-banner [hidden] { display: none; }
 
 /* =============================================================
    Empty State

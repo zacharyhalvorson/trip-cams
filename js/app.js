@@ -200,10 +200,11 @@ const App = (() => {
     dom.modal = $('#modal');
     dom.modalName = $('#modalName');
     dom.modalClose = $('#modalClose');
-    dom.offlineBanner = $('#offlineBanner');
     dom.pullToRefresh = $('#pullToRefresh');
     dom.updateBanner = $('#updateBanner');
     dom.updateBtn = $('#updateBtn');
+    dom.statusMessage = $('#statusMessage');
+    dom.statusDismissBtn = $('#statusDismissBtn');
   }
 
   async function init() {
@@ -483,8 +484,9 @@ const App = (() => {
       }
     });
 
-    // Update banner
-    dom.updateBtn.addEventListener('click', _applyUpdate);
+    // One status bar for app updates and connection notices.
+    dom.updateBtn.addEventListener('click', _onStatusAction);
+    dom.statusDismissBtn.addEventListener('click', _dismissConnectionNotice);
 
     // Online/offline
     window.addEventListener('online', () => {
@@ -2009,16 +2011,7 @@ const App = (() => {
     }
 
     async function doRefresh() {
-      _lastFilteredIds = '';
-      await loadCameras(true);
-      const bounds = list.getBoundingClientRect();
-      for (const card of list.querySelectorAll('.camera-card')) {
-        const rect = card.getBoundingClientRect();
-        if (rect.bottom > bounds.top && rect.top < bounds.bottom) {
-          const slides = card.querySelectorAll('.cluster-slide');
-          loadListImage(slides.length ? slides[Number(card.dataset.page) || 0].querySelector('img') : card.querySelector('img'), true);
-        }
-      }
+      await refreshCameraData();
     }
 
     // ── Wheel events (trackpad / mouse) ──
@@ -2607,15 +2600,77 @@ const App = (() => {
   }
 
 
-  // ── Online/Offline ───────────────────────────────────────────
+  // ── Shared status bar ────────────────────────────────────────
+
+  let _connectionNotice = '';
+  let _dismissedConnectionNotice = '';
+  let _retryingConnection = false;
+  let _applyingUpdate = false;
 
   function updateOnlineStatus() {
-    const saved = _savedImageAt || [..._cameraSources.values()].some(r => r.stale || r.error);
-    const offline = navigator.onLine === false;
-    dom.offlineBanner.classList.toggle('visible', offline || !!saved);
-    const text = document.getElementById('connectionStatus');
-    if (text) text.textContent = offline ? 'Offline — saved images may be old'
-      : saved ? 'Weak service — showing saved data; images may be old' : '';
+    const sources = [..._cameraSources.values()];
+    const notice = navigator.onLine === false ? 'offline'
+      : _savedImageAt || sources.some(r => r.stale && r.data?.length) ? 'saved'
+      : sources.some(r => r.error || r.stale) ? 'unavailable' : '';
+    if (notice !== _connectionNotice) _dismissedConnectionNotice = '';
+    _connectionNotice = notice;
+    _renderStatusBar();
+  }
+
+  function _renderStatusBar() {
+    const update = !!_waitingSW;
+    const visible = !_applyingUpdate && (update ||
+      (!!_connectionNotice && _connectionNotice !== _dismissedConnectionNotice));
+    dom.updateBanner.classList.toggle('visible', visible);
+    // Hidden bars must not leave focusable controls behind.
+    dom.updateBtn.hidden = !visible || (!update && _connectionNotice === 'offline');
+    dom.statusDismissBtn.hidden = !visible || update;
+    dom.updateBtn.disabled = !update && _retryingConnection;
+    const message = update ? 'A new version is available'
+      : _connectionNotice === 'offline' ? 'Offline · Using saved data'
+      : _connectionNotice === 'saved' ? 'Using saved camera data'
+      : _connectionNotice === 'unavailable' ? 'Some feeds unavailable' : '';
+    if (dom.statusMessage.textContent !== message) dom.statusMessage.textContent = message;
+    dom.updateBtn.textContent = update ? 'Refresh' : _retryingConnection ? 'Retrying…' : 'Retry';
+  }
+
+  function _dismissConnectionNotice() {
+    if (_waitingSW) return;
+    _dismissedConnectionNotice = _connectionNotice;
+    _renderStatusBar();
+  }
+
+  async function _onStatusAction() {
+    if (_waitingSW) { _applyUpdate(); return; }
+    if (_retryingConnection || !_connectionNotice ||
+        _connectionNotice === _dismissedConnectionNotice || navigator.onLine === false) return;
+    _retryingConnection = true;
+    _renderStatusBar();
+    try {
+      await refreshCameraData();
+    } catch (e) {
+      console.warn('Could not refresh camera data:', e.message);
+    } finally {
+      _retryingConnection = false;
+      updateOnlineStatus();
+    }
+  }
+
+  async function refreshCameraData() {
+    _savedImageAt = 0;
+    _lastFilteredIds = '';
+    await loadCameras(true);
+    const list = dom.cameraList;
+    const bounds = list.getBoundingClientRect();
+    const bottom = Math.min(bounds.bottom, window.innerHeight);
+    for (const card of list.querySelectorAll('.camera-card')) {
+      const rect = card.getBoundingClientRect();
+      if (rect.bottom > bounds.top && rect.top < bottom) {
+        const slides = card.querySelectorAll('.cluster-slide');
+        loadListImage(slides.length ? slides[Number(card.dataset.page) || 0].querySelector('img') : card.querySelector('img'), true);
+      }
+    }
+    updateOnlineStatus();
   }
 
   // ── Service Worker ───────────────────────────────────────────
@@ -2666,11 +2721,13 @@ const App = (() => {
 
   function _showUpdateBanner(waitingSW) {
     _waitingSW = waitingSW;
-    dom.updateBanner.classList.add('visible');
+    _renderStatusBar();
   }
 
   function _applyUpdate() {
-    dom.updateBanner.classList.remove('visible');
+    if (_applyingUpdate) return;
+    _applyingUpdate = true;
+    _renderStatusBar();
     if (_waitingSW) {
       _waitingSW.postMessage({ type: 'SKIP_WAITING' });
     }

@@ -72,10 +72,11 @@
     </div>
   </header>
 
-  <!-- Update Banner -->
-  <div class="update-banner" id="updateBanner">
-    <span class="update-banner-text">A new version is available</span>
+  <!-- Shared update and connection status bar -->
+  <div class="update-banner" id="updateBanner" role="status">
+    <span class="update-banner-text" id="statusMessage"></span>
     <button class="update-banner-btn" id="updateBtn">Refresh</button>
+    <button class="status-dismiss-btn" id="statusDismissBtn" aria-label="Dismiss connection notice" hidden>&times;</button>
   </div>
 
   <!-- Location Dropdown -->
@@ -169,14 +170,6 @@
         </div>
       </div>
     </div>
-  </div>
-
-  <!-- Offline Banner -->
-  <div class="offline-banner" id="offlineBanner">
-    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
-      <path d="M1 1l22 22M16.72 11.06A10.94 10.94 0 0 1 19 12.55M5 12.55a10.94 10.94 0 0 1 5.17-2.39M10.71 5.05A16 16 0 0 1 22.56 9M1.42 9a15.91 15.91 0 0 1 4.7-2.88M8.53 16.11a6 6 0 0 1 6.95 0M12 20h.01"/>
-    </svg>
-    <span id="connectionStatus">Showing saved data; images may be old</span>
   </div>
 
   <!-- Scripts -->
