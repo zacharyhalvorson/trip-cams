@@ -6,6 +6,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
   pages: write
   id-token: write
 
@@ -15,6 +16,8 @@ concurrency:
 
 jobs:
   deploy:
+    env:
+      PAGES_ARTIFACT: github-pages-${{ github.run_id }}-${{ github.run_attempt }}
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -28,8 +31,39 @@ jobs:
         run: |
           node --test tests/*.test.js
       - uses: actions/configure-pages@v4
+      - name: Stage website files
+        run: |
+          mkdir _site
+          cp index.html sw.js manifest.json CNAME _site/
+          cp -R css js data img vendor _site/
+          touch _site/.nojekyll
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: .
+          name: ${{ env.PAGES_ARTIFACT }}
+          path: _site
+      - name: Wait for uploaded artifact metadata
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          node <<'NODE'
+          (async () => {
+            const url = `${process.env.GITHUB_API_URL}/repos/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}/artifacts`;
+            for (let attempt = 0; attempt < 8; attempt++) {
+              const response = await fetch(url, { headers: {
+                Authorization: `Bearer ${process.env.GITHUB_TOKEN}`,
+                Accept: 'application/vnd.github+json',
+              } });
+              if (!response.ok) throw new Error(`Artifact metadata HTTP ${response.status}`);
+              const data = await response.json();
+              const artifacts = data.artifacts.filter(a => a.name === process.env.PAGES_ARTIFACT && !a.expired);
+              if (artifacts.length === 1) { console.log('Site artifact is available'); return; }
+              if (artifacts.length > 1) throw new Error('Duplicate site artifacts');
+              await new Promise(resolve => setTimeout(resolve, 2000));
+            }
+            throw new Error('Uploaded site artifact is not yet available');
+          })().catch(error => { console.error(error.message); process.exitCode = 1; });
+          NODE
       - id: deployment
         uses: actions/deploy-pages@v4
+        with:
+          artifact_name: ${{ env.PAGES_ARTIFACT }}
