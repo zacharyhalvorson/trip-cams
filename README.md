@@ -167,7 +167,7 @@ Open `ios/TripCams/TripCams.xcodeproj` in Xcode to build and run.
 - **Vanilla JavaScript** — no frameworks, no bundler, no build step (web)
 - **SwiftUI** + **MapKit** — native iOS app
 - **Leaflet** + **Leaflet.MarkerCluster** — interactive mapping (web)
-- **Esri map tiles** — detailed streets, labeled dark maps, and a hybrid city/road overlay for satellite imagery; visible tiles are cached for poor service
+- **Esri map tiles** — quiet light/dark gray maps with separate city/town labels, and a hybrid city/road overlay for satellite imagery; visible tiles are cached for poor service
 - **OSRM** — road geometry for route computation and corridor filtering
 - **Photon/Komoot** — geocoding for custom origin/destination search
 - **Service Worker** — tiered caching for API responses, images, map tiles (web)
@@ -175,7 +175,7 @@ Open `ios/TripCams/TripCams.xcodeproj` in Xcode to build and run.
 
 Map-provider maintenance: Esri has scheduled these legacy raster services for
 [retirement in 2028–2029](https://www.esri.com/arcgis-blog/products/arcgis-living-atlas/announcements/sunsetting-legacy-basemaps).
-Replace the hybrid overlay before March 2028 and street/dark services before December 2029.
+Replace the hybrid overlay before March 2028 and light/dark canvas services before December 2029.
 
 ## Deployment
 

@@ -17,9 +17,10 @@ const TripMap = (() => {
   let routeGeneration = 0;
   let viewKey = null;
 
-  // Street tiles include city, highway and street labels. Dark canvas and
-  // imagery need a companion reference layer; the base tiles alone omit names.
-  const TILE_LIGHT = 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}';
+  // Neutral canvas keeps the route prominent. Its companion reference layer
+  // supplies city/town names and stays readable above weather overlays.
+  const TILE_LIGHT = 'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}';
+  const LABEL_LIGHT = 'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Reference/MapServer/tile/{z}/{y}/{x}';
   const TILE_DARK = 'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}';
   const LABEL_DARK = 'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}';
   const TILE_SATELLITE = 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}';
@@ -39,16 +40,12 @@ const TripMap = (() => {
       tileLayer.options.attribution = attribution;
       map.attributionControl?.addAttribution(attribution);
     }
-    tileLayer.options.maxNativeZoom = isSatellite || !dark ? 18 : 16;
+    tileLayer.options.maxNativeZoom = isSatellite ? 18 : 16;
     tileLayer.setUrl(isSatellite ? TILE_SATELLITE : dark ? TILE_DARK : TILE_LIGHT);
-    const labels = isSatellite ? LABEL_SATELLITE : dark ? LABEL_DARK : null;
-    if (labels) {
-      labelLayer.options.maxNativeZoom = isSatellite ? 18 : 16;
-      labelLayer.setUrl(labels);
-      if (!map.hasLayer(labelLayer)) labelLayer.addTo(map);
-    } else if (map.hasLayer(labelLayer)) {
-      map.removeLayer(labelLayer);
-    }
+    const labels = isSatellite ? LABEL_SATELLITE : dark ? LABEL_DARK : LABEL_LIGHT;
+    labelLayer.options.maxNativeZoom = isSatellite ? 18 : 16;
+    labelLayer.setUrl(labels);
+    if (!map.hasLayer(labelLayer)) labelLayer.addTo(map);
   }
 
   function init() {
@@ -60,7 +57,7 @@ const TripMap = (() => {
     tileLayer = L.tileLayer(isDarkMode() ? TILE_DARK : TILE_LIGHT, {
       attribution: TILE_ATTR,
       maxZoom: 18,
-      maxNativeZoom: isDarkMode() ? 16 : 18,
+      maxNativeZoom: 16,
       updateWhenIdle: true,
       updateWhenZooming: false,
       keepBuffer: 1,
@@ -70,7 +67,7 @@ const TripMap = (() => {
     const labels = map.createPane('mapLabels');
     labels.style.zIndex = '550';
     labels.style.pointerEvents = 'none';
-    labelLayer = L.tileLayer(LABEL_DARK, {
+    labelLayer = L.tileLayer(isDarkMode() ? LABEL_DARK : LABEL_LIGHT, {
       pane: 'mapLabels', attribution: TILE_ATTR, maxZoom: 18, maxNativeZoom: 16,
       updateWhenIdle: true, updateWhenZooming: false, keepBuffer: 1,
       interactive: false,

@@ -82,11 +82,13 @@ function basemapFixture(dark = false) {
     appearance(value) { theme.matches = value; appearanceChanged({ matches: value }); } };
 }
 
-test('standard map includes street and city names without a second tile download', () => {
+test('standard map pairs a quiet gray canvas with visible place labels', () => {
   const f = basemapFixture();
-  assert.match(f.tiles[0].url, /World_Street_Map/);
-  assert.equal(f.tiles[0].options.maxNativeZoom, 18);
-  assert.equal(f.active.has(f.tiles[1]), false);
+  assert.match(f.tiles[0].url, /World_Light_Gray_Base/);
+  assert.match(f.tiles[1].url, /World_Light_Gray_Reference/);
+  assert.equal(f.tiles[0].options.maxNativeZoom, 16);
+  assert.equal(f.tiles[1].options.maxNativeZoom, 16);
+  assert.equal(f.active.has(f.tiles[1]), true);
   assert.equal(f.tiles[0].options.updateWhenZooming, false);
 });
 
@@ -103,8 +105,9 @@ test('dark and satellite maps keep the right readable labels through appearance 
   f.appearance(false);
   assert.match(base.url, /World_Imagery/, 'appearance changes must not replace the satellite view');
   f.api.toggleSatellite();
-  assert.match(base.url, /World_Street_Map/);
-  assert.equal(f.active.has(labels), false);
+  assert.match(base.url, /World_Light_Gray_Base/);
+  assert.match(labels.url, /World_Light_Gray_Reference/);
+  assert.equal(f.active.has(labels), true);
   assert.match(base.options.attribution, /OSM/);
   f.appearance(true);
   assert.match(base.url, /World_Dark_Gray_Base/);
@@ -114,7 +117,7 @@ test('dark and satellite maps keep the right readable labels through appearance 
   assert.equal(f.fits(), 1, 'style changes must preserve the map viewport');
 });
 
-test('dark and satellite reference labels stay above precipitation and below camera markers', () => {
+test('place labels stay above precipitation and below camera markers in every style', () => {
   const f = basemapFixture();
   const pane = f.panes.get('mapLabels');
   assert.ok(Number(pane.style.zIndex) > 450 && Number(pane.style.zIndex) < 600);
