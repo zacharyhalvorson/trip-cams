@@ -1,5 +1,5 @@
 /* Trip Cams: versioned app shell plus bounded runtime caches. */
-const CACHE_NAME = 'tripcams-v58';
+const CACHE_NAME = 'tripcams-v59';
 const STATIC_ASSETS = [
   './', 'index.html', 'css/styles.css', 'js/app.js', 'js/viewport.js', 'js/api.js',
   'js/cameras.js', 'js/map.js', 'js/weather.js', 'js/weather-palette.js', 'js/camera-timeline.js', 'data/route.json', 'data/region-bounds.json',
@@ -188,7 +188,7 @@ async function reportSavedImage(clientId, at) {
 }
 function isRoutingApi(url) { return url.hostname === 'router.project-osrm.org'; }
 function isMapTile(url) {
-  return url.hostname.endsWith('.arcgisonline.com') || url.hostname.endsWith('.tile.openstreetmap.org');
+  return url.hostname.endsWith('.arcgisonline.com') || url.hostname === 'who.maptiles.arcgis.com' || url.hostname.endsWith('.tile.openstreetmap.org');
 }
 function isCameraImage(url) {
   if (url.pathname.startsWith('/api/')) return false;

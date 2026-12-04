@@ -663,21 +663,13 @@ button {
   color: var(--text-secondary);
 }
 
-/* Hide Leaflet attribution — keep in DOM for legal compliance, just visually minimal */
+/* Readable map credit, kept clear of the camera sheet and zoom controls. */
 .leaflet-control-attribution {
-  font-size: 0;
-  background: transparent !important;
-  box-shadow: none !important;
-  pointer-events: none;
-  opacity: 0;
-  transition: opacity 0.2s;
-}
-
-.map-container:hover .leaflet-control-attribution,
-.map-container:active .leaflet-control-attribution {
   font-size: 9px;
-  opacity: 0.5;
-  pointer-events: auto;
+  max-width: min(70vw, 420px);
+  background: var(--surface-overlay) !important;
+  box-shadow: none !important;
+  color: var(--text-secondary);
 }
 
 .leaflet-control-attribution a {

@@ -12,21 +12,43 @@ const TripMap = (() => {
   let _viewportCallback = null;
   let _lastProgrammaticMove = 0;
   let tileLayer = null;
+  let labelLayer = null;
   let isSatellite = false;
   let routeGeneration = 0;
   let viewKey = null;
 
-  // CARTO basemaps now require an API key (tiles render an "API KEY REQUIRED"
-  // watermark without one). Esri's gray canvas basemaps are keyless; native
-  // tiles stop at zoom 16, so Leaflet upscales beyond that.
-  const TILE_LIGHT = 'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}';
+  // Street tiles include city, highway and street labels. Dark canvas and
+  // imagery need a companion reference layer; the base tiles alone omit names.
+  const TILE_LIGHT = 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}';
   const TILE_DARK = 'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}';
+  const LABEL_DARK = 'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}';
   const TILE_SATELLITE = 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}';
+  const LABEL_SATELLITE = 'https://who.maptiles.arcgis.com/arcgis/rest/services/World_Hybrid_Overlay/MapServer/tile/{z}/{y}/{x}';
   const TILE_ATTR = '&copy; <a href="https://www.esri.com/">Esri</a>, HERE, Garmin, &copy; <a href="https://www.openstreetmap.org/copyright">OSM</a> contributors';
   const TILE_SAT_ATTR = '&copy; Esri &mdash; Source: Esri, Maxar, Earthstar Geographics';
 
   function isDarkMode() {
     return window.matchMedia('(prefers-color-scheme: dark)').matches;
+  }
+
+  function syncBasemap() {
+    const dark = isDarkMode();
+    const attribution = isSatellite ? TILE_SAT_ATTR : TILE_ATTR;
+    if (tileLayer.options.attribution !== attribution) {
+      map.attributionControl?.removeAttribution(tileLayer.options.attribution);
+      tileLayer.options.attribution = attribution;
+      map.attributionControl?.addAttribution(attribution);
+    }
+    tileLayer.options.maxNativeZoom = isSatellite || !dark ? 18 : 16;
+    tileLayer.setUrl(isSatellite ? TILE_SATELLITE : dark ? TILE_DARK : TILE_LIGHT);
+    const labels = isSatellite ? LABEL_SATELLITE : dark ? LABEL_DARK : null;
+    if (labels) {
+      labelLayer.options.maxNativeZoom = isSatellite ? 18 : 16;
+      labelLayer.setUrl(labels);
+      if (!map.hasLayer(labelLayer)) labelLayer.addTo(map);
+    } else if (map.hasLayer(labelLayer)) {
+      map.removeLayer(labelLayer);
+    }
   }
 
   function init() {
@@ -38,22 +60,33 @@ const TripMap = (() => {
     tileLayer = L.tileLayer(isDarkMode() ? TILE_DARK : TILE_LIGHT, {
       attribution: TILE_ATTR,
       maxZoom: 18,
-      maxNativeZoom: 16,
+      maxNativeZoom: isDarkMode() ? 16 : 18,
+      updateWhenIdle: true,
+      updateWhenZooming: false,
+      keepBuffer: 1,
     }).addTo(map);
 
-    // Switch tiles when color scheme changes
-    window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', (e) => {
-      if (!isSatellite) {
-        tileLayer.setUrl(e.matches ? TILE_DARK : TILE_LIGHT);
-      }
+    // Keep names readable above precipitation/coverage, below camera markers.
+    const labels = map.createPane('mapLabels');
+    labels.style.zIndex = '550';
+    labels.style.pointerEvents = 'none';
+    labelLayer = L.tileLayer(LABEL_DARK, {
+      pane: 'mapLabels', attribution: TILE_ATTR, maxZoom: 18, maxNativeZoom: 16,
+      updateWhenIdle: true, updateWhenZooming: false, keepBuffer: 1,
+      interactive: false,
+    });
+    syncBasemap();
 
+    // Switch tiles when color scheme changes
+    window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+      if (!isSatellite) syncBasemap();
     });
 
     // Zoom control on the right
     L.control.zoom({ position: 'topright' }).addTo(map);
 
-    // Attribution bottom-right
-    L.control.attribution({ position: 'bottomleft', prefix: false }).addTo(map);
+    // Always visible, including when the camera sheet covers the map bottom.
+    L.control.attribution({ position: 'topleft', prefix: false }).addTo(map);
 
     // Marker cluster group
     markerCluster = L.markerClusterGroup({
@@ -425,13 +458,7 @@ const TripMap = (() => {
 
   function toggleSatellite() {
     isSatellite = !isSatellite;
-    if (isSatellite) {
-      tileLayer.options.maxNativeZoom = 18; // imagery is available well past the canvas limit
-      tileLayer.setUrl(TILE_SATELLITE);
-    } else {
-      tileLayer.options.maxNativeZoom = 16;
-      tileLayer.setUrl(isDarkMode() ? TILE_DARK : TILE_LIGHT);
-    }
+    syncBasemap();
     saveView();
     return isSatellite;
   }

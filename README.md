@@ -11,7 +11,7 @@ Trip Cams is a progressive web app that shows real-time highway camera feeds alo
 - **Route anywhere** — enter any origin and destination via search, or choose a predefined corridor (Northern, Southern, Lethbridge Spur). Routes are computed using OSRM road geometry
 - **35 camera regions** — live feeds from 11 Canadian provinces/territories and 24 US states, with cameras detected automatically based on your route
 - **Smart corridor filtering** — 1 km buffer along OSRM road geometry for precise camera matching; falls back to 25 km for predefined routes or 5 km for straight-line segments
-- **Interactive map** with clustered markers, satellite view toggle, and route polyline
+- **Detailed map** with city, town, highway and street names, clustered cameras, satellite labels, and the route polyline
 - **Weather radar and forecast** — auto-looping observed radar and forecasts in a single 1h/12h timeline, an intensity legend popover, and provider camera replay
 - **Synced map + list** — scroll the camera list and the map follows, or pan the map and the list scrolls to the nearest camera
 - **Progressive loading** — camera regions fetch in parallel and render as they arrive
@@ -167,10 +167,15 @@ Open `ios/TripCams/TripCams.xcodeproj` in Xcode to build and run.
 - **Vanilla JavaScript** — no frameworks, no bundler, no build step (web)
 - **SwiftUI** + **MapKit** — native iOS app
 - **Leaflet** + **Leaflet.MarkerCluster** — interactive mapping (web)
+- **Esri map tiles** — detailed streets, labeled dark maps, and a hybrid city/road overlay for satellite imagery; visible tiles are cached for poor service
 - **OSRM** — road geometry for route computation and corridor filtering
 - **Photon/Komoot** — geocoding for custom origin/destination search
 - **Service Worker** — tiered caching for API responses, images, map tiles (web)
 - **GitHub Pages** — automatic deployment via GitHub Actions
+
+Map-provider maintenance: Esri has scheduled these legacy raster services for
+[retirement in 2028–2029](https://www.esri.com/arcgis-blog/products/arcgis-living-atlas/announcements/sunsetting-legacy-basemaps).
+Replace the hybrid overlay before March 2028 and street/dark services before December 2029.
 
 ## Deployment
 

@@ -54,3 +54,70 @@ test('map snapshots restore only the same route and validate the saved viewport'
   f.session.set('tripcams_map_view', JSON.stringify({ key: 'broken', lat: null, lon: -122, zoom: 200 }));
   assert.equal(f.api.setViewKey('broken', true), false);
 });
+
+function basemapFixture(dark = false) {
+  const f = fixture(), tiles = [], active = new Set(), panes = new Map();
+  let appearanceChanged, fits = 0;
+  const theme = { matches: dark, addEventListener: (name, fn) => { appearanceChanged = fn; } };
+  const map = {
+    createPane(name) { const pane = { style: {} }; panes.set(name, pane); return pane; },
+    hasLayer: layer => active.has(layer), addLayer: layer => active.add(layer), removeLayer: layer => active.delete(layer),
+    on() {}, fitBounds() { fits++; },
+  };
+  f.ctx.window = { matchMedia: () => theme, addEventListener() {} };
+  Object.assign(f.ctx.L, {
+    map: () => map,
+    tileLayer(url, options) {
+      const layer = { url, options, setUrl(value) { this.url = value; }, addTo(target) { target.addLayer(this); return this; } };
+      tiles.push(layer); return layer;
+    },
+    markerClusterGroup: () => ({}),
+    control: {
+      zoom: () => ({ addTo() {} }),
+      attribution: () => ({ addTo(target) { target.attributionControl = { removeAttribution() {}, addAttribution() {} }; } }),
+    },
+  });
+  f.api.init();
+  return { ...f, tiles, active, panes, fits: () => fits,
+    appearance(value) { theme.matches = value; appearanceChanged({ matches: value }); } };
+}
+
+test('standard map includes street and city names without a second tile download', () => {
+  const f = basemapFixture();
+  assert.match(f.tiles[0].url, /World_Street_Map/);
+  assert.equal(f.tiles[0].options.maxNativeZoom, 18);
+  assert.equal(f.active.has(f.tiles[1]), false);
+  assert.equal(f.tiles[0].options.updateWhenZooming, false);
+});
+
+test('dark and satellite maps keep the right readable labels through appearance changes', () => {
+  const f = basemapFixture(true), [base, labels] = f.tiles;
+  assert.match(labels.url, /World_Dark_Gray_Reference/);
+  assert.equal(f.active.has(labels), true);
+  assert.equal(labels.options.maxNativeZoom, 16);
+  f.api.toggleSatellite();
+  assert.match(base.url, /World_Imagery/);
+  assert.match(labels.url, /World_Hybrid_Overlay/);
+  assert.equal(labels.options.maxNativeZoom, 18);
+  assert.match(base.options.attribution, /Maxar/);
+  f.appearance(false);
+  assert.match(base.url, /World_Imagery/, 'appearance changes must not replace the satellite view');
+  f.api.toggleSatellite();
+  assert.match(base.url, /World_Street_Map/);
+  assert.equal(f.active.has(labels), false);
+  assert.match(base.options.attribution, /OSM/);
+  f.appearance(true);
+  assert.match(base.url, /World_Dark_Gray_Base/);
+  assert.match(labels.url, /World_Dark_Gray_Reference/);
+  assert.equal(f.active.has(labels), true);
+  assert.equal(f.tiles.length, 2, 'reuse one label layer instead of accumulating layers');
+  assert.equal(f.fits(), 1, 'style changes must preserve the map viewport');
+});
+
+test('dark and satellite reference labels stay above precipitation and below camera markers', () => {
+  const f = basemapFixture();
+  const pane = f.panes.get('mapLabels');
+  assert.ok(Number(pane.style.zIndex) > 450 && Number(pane.style.zIndex) < 600);
+  assert.equal(pane.style.pointerEvents, 'none');
+  assert.equal(f.tiles[1].options.interactive, false);
+});
