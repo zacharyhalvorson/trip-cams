@@ -112,9 +112,13 @@ function jsonResponse(body, status, origin, extra = {}) {
   });
 }
 
+const pendingAggregates = new Map();
+
 export default {
   async fetch(request) {
     const origin = request.headers.get('Origin');
+
+    if (!isOriginAllowed(origin)) return jsonResponse({ error: 'Origin not allowed' }, 403, origin);
 
     // Handle CORS preflight. Chrome's Private Network Access check adds a
     // preflight when a page talks to a local address (e.g. `wrangler dev`).
@@ -142,9 +146,14 @@ export default {
         return jsonResponse({ error: `Host not allowed: ${host}` }, 403, origin);
       }
       try {
-        const data = url.pathname === '/ibi/cameras'
-          ? await ibiCameras(host)
-          : await ibiEvents(host);
+        const key = `${url.pathname}:${host}`;
+        let pending = pendingAggregates.get(key);
+        if (!pending) {
+          pending = (url.pathname === '/ibi/cameras' ? ibiCameras(host) : ibiEvents(host))
+            .finally(() => pendingAggregates.delete(key));
+          pendingAggregates.set(key, pending);
+        }
+        const data = await pending;
         return jsonResponse(data, 200, origin, { 'Cache-Control': 'public, max-age=60' });
       } catch (err) {
         return jsonResponse({ error: `IBI fetch failed: ${err.message}` }, 502, origin);
@@ -198,11 +207,18 @@ async function proxy(request, url, origin) {
   }
 
   try {
-    const proxyResponse = await fetch(reencode(targetUrl), {
-      method: request.method,
-      headers: UPSTREAM_HEADERS,
-      redirect: 'follow',
-    });
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    let proxyResponse, body;
+    try {
+      proxyResponse = await fetch(reencode(targetUrl), {
+        method: request.method,
+        headers: UPSTREAM_HEADERS,
+        redirect: 'follow',
+        signal: controller.signal,
+      });
+      body = request.method === 'HEAD' ? null : await proxyResponse.arrayBuffer();
+    } finally { clearTimeout(timer); }
 
     const headers = new Headers(proxyResponse.headers);
     for (const [key, value] of Object.entries(corsHeaders(origin))) {
@@ -212,7 +228,7 @@ async function proxy(request, url, origin) {
       headers.set('Content-Type', 'application/json');
     }
 
-    return new Response(proxyResponse.body, {
+    return new Response(body, {
       status: proxyResponse.status,
       headers,
     });
@@ -224,9 +240,13 @@ async function proxy(request, url, origin) {
 // ── IBI 511 keyless aggregation ────────────────────────────────
 
 async function fetchJSON(url, headers = UPSTREAM_HEADERS) {
-  const resp = await fetch(url, { headers, cf: UPSTREAM_CF });
-  if (!resp.ok) throw new Error(`upstream HTTP ${resp.status} for ${new URL(url).pathname}`);
-  return resp.json();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const resp = await fetch(url, { headers, cf: UPSTREAM_CF, signal: controller.signal });
+    if (!resp.ok) throw new Error(`upstream HTTP ${resp.status} for ${new URL(url).pathname}`);
+    return await resp.json();
+  } finally { clearTimeout(timer); }
 }
 
 // Fetch every page of /List/GetData/<kind> (DataTables-style paging).
@@ -246,20 +266,33 @@ async function ibiList(host, kind) {
     size = IBI_SMALL_PAGE;
     first = await page(0, size);
   }
-  const total = Number(first.recordsTotal) || 0;
-  const rows = Array.isArray(first.data) ? first.data : [];
+  if (!Array.isArray(first.data) || !Number.isFinite(Number(first.recordsTotal))) throw new Error('Invalid camera list');
+  const total = Number(first.recordsTotal);
+  const rows = first.data;
+  if (total > size * IBI_MAX_PAGES) throw new Error('Camera list exceeds pagination limit');
 
   const starts = [];
   for (let s = size; s < total && starts.length < IBI_MAX_PAGES - 1; s += size) {
     starts.push(s);
   }
-  const rest = await Promise.all(
-    starts.map(s => page(s, size).then(p => (Array.isArray(p.data) ? p.data : [])).catch(err => {
-      console.warn(`[ibi] ${host} ${kind}: page at ${s} failed (${err.message})`);
-      return [];
-    }))
-  );
-  return rows.concat(...rest);
+  const rest = new Array(starts.length);
+  let next = 0;
+  async function worker() {
+    while (next < starts.length) {
+      const index = next++;
+      const result = await page(starts[index], size);
+      if (!Array.isArray(result.data) || result.data.length < Math.min(size, total - starts[index])) {
+        throw new Error(`Incomplete camera page at ${starts[index]}`);
+      }
+      rest[index] = result.data;
+    }
+  }
+  // Bound fan-out and fail an incomplete snapshot instead of caching it as a
+  // full catalog (which would make cameras disappear until the next refresh).
+  await Promise.all(Array.from({ length: Math.min(6, starts.length) }, worker));
+  const complete = rows.concat(...rest);
+  if (complete.length !== total) throw new Error('Incomplete camera list');
+  return complete;
 }
 
 // /map/mapIcons/<layer> → Map of itemId → [lat, lon]

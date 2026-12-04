@@ -274,8 +274,9 @@ const API = (() => {
       events = events || [];
     }
 
+    if (!Array.isArray(events)) return [];
     return events.filter(e => e && _pick(e, fields.lat) && _pick(e, fields.lon)).map(e => ({
-      id: `${region}-evt-${_pick(e, fields.id) || Math.random().toString(36).slice(2)}`,
+      id: `${region}-evt-${_pick(e, fields.id) || [_pick(e, fields.lat), _pick(e, fields.lon), _pick(e, fields.title)].join('|')}`,
       region,
       lat: parseFloat(_pick(e, fields.lat)),
       lon: parseFloat(_pick(e, fields.lon)),
@@ -348,32 +349,21 @@ const API = (() => {
   const CACHE_KEY = 'tripcams_cache';
   const CACHE_DURATION = 5 * 60 * 1000; // 5 minutes
 
-  // Simple in-memory + localStorage cache
   const memCache = {};
 
   function getCachedData(region) {
-    if (memCache[region]) {
-      const fresh = Date.now() - memCache[region].ts < CACHE_DURATION;
-      return { data: memCache[region].data, fresh, ts: memCache[region].ts };
-    }
     try {
-      const stored = localStorage.getItem(`${CACHE_KEY}_${region}`);
-      if (stored) {
-        const parsed = JSON.parse(stored);
-        memCache[region] = parsed;
-        const fresh = Date.now() - parsed.ts < CACHE_DURATION;
-        return { data: parsed.data, fresh, ts: parsed.ts };
-      }
-    } catch (e) { /* ignore */ }
-    return null;
+      const parsed = memCache[region] || JSON.parse(localStorage.getItem(`${CACHE_KEY}_${region}`) || 'null');
+      if (!parsed || !Number.isFinite(parsed.ts) || !parsed.data) return null;
+      memCache[region] = parsed;
+      return { ...parsed, fresh: parsed.ts > 0 && Date.now() - parsed.ts < CACHE_DURATION };
+    } catch { return null; }
   }
 
-  function setCachedData(region, data) {
-    const entry = { data, ts: Date.now() };
+  function setCachedData(region, data, ts = Date.now()) {
+    const entry = { data, ts };
     memCache[region] = entry;
-    try {
-      localStorage.setItem(`${CACHE_KEY}_${region}`, JSON.stringify(entry));
-    } catch (e) { /* quota exceeded, ignore */ }
+    try { localStorage.setItem(`${CACHE_KEY}_${region}`, JSON.stringify(entry)); } catch { /* storage is optional */ }
   }
 
   // ── Network helpers ────────────────────────────────────────────
@@ -403,323 +393,189 @@ const API = (() => {
     return false;
   }
 
-  function getTimeouts() {
-    const slow = isSlowConnection();
-    return { direct: slow ? 20000 : 10000, proxy: slow ? 25000 : 15000 };
-  }
+  const pendingRequests = new Map();
+  const responseTimes = new WeakMap();
 
   async function fetchDirect(url, options = {}) {
+    const existing = pendingRequests.get(url);
+    if (existing && !existing.signal?.aborted && (existing.scope === (options.requestScope || options.signal)) && !options.signal?.aborted) return existing.promise;
     const controller = new AbortController();
-    // Worker aggregate routes fan out to several upstream pages; give them the proxy budget
-    const ms = isSelfProxyUrl(url) ? getTimeouts().proxy : getTimeouts().direct;
-    const timeout = setTimeout(() => controller.abort(), ms);
-    try {
-      const resp = await fetch(url, { ...options, signal: controller.signal });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      return await parseJSON(resp);
-    } finally {
-      clearTimeout(timeout);
-    }
-  }
-
-  async function fetchViaProxy(url, proxyFn, options = {}) {
-    const proxied = proxyFn(url);
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), getTimeouts().proxy);
-    try {
-      const resp = await fetch(proxied, { ...options, signal: controller.signal });
-      if (!resp.ok) {
-        const err = new Error(`HTTP ${resp.status}`);
-        err.status = resp.status;
-        throw err;
-      }
-      return await parseJSON(resp);
-    } finally {
-      clearTimeout(timeout);
-    }
-  }
-
-  async function fetchFallback(region) {
-    try {
-      const resp = await fetch(`./data/cameras-${region.toLowerCase()}.json`);
-      if (!resp.ok) return null;
-      return await resp.json();
-    } catch (e) {
-      return null;
-    }
-  }
-
-  // Use the worker first: DOT endpoints often lack CORS, and waiting for a
-  // direct request to time out adds 10–20 seconds before usable data arrives.
-  // A failure for one upstream must not disable the worker for other regions.
-  async function fetchWithRetry(url) {
-    if (isSelfProxyUrl(url)) return fetchDirect(url);
-    for (const proxyFn of CORS_PROXIES) {
+    const abort = () => controller.abort();
+    const parent = options.signal;
+    if (parent?.aborted) throw new DOMException('Cancelled', 'AbortError');
+    parent?.addEventListener('abort', abort, { once: true });
+    const timeout = setTimeout(abort, options.timeout || (isSlowConnection() ? 10000 : 6000));
+    const entry = { signal: parent, scope: options.requestScope || parent };
+    entry.promise = (async () => {
       try {
-        return await fetchViaProxy(url, proxyFn);
-      } catch (e) { /* try direct if this upstream is unavailable via the worker */ }
-    }
-    return fetchDirect(url);
-  }
-
-  // Background refresh — updates cache silently
-  async function refreshRegion(region, endpoint) {
-    try {
-      const raw = await fetchWithRetry(endpoint);
-      // Only overwrite cache if API returned actual data
-      const normalizer = getNormalizer(region);
-      if (normalizer(raw).length > 0) {
-        setCachedData(region, raw);
+        const resp = await fetch(url, { signal: controller.signal, cache: options.force ? 'reload' : 'default' });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        // Keep the timeout armed until the whole body has arrived.
+        const data = await parseJSON(resp);
+        if (data && typeof data === 'object' && resp.headers?.get('x-tripcams-cached') === '1') {
+          responseTimes.set(data, Number(resp.headers.get('x-tripcams-cached-at')) || 0);
+        }
+        return data;
+      } finally {
+        clearTimeout(timeout);
+        parent?.removeEventListener('abort', abort);
+        if (pendingRequests.get(url) === entry) pendingRequests.delete(url);
       }
-    } catch (e) {
-      // Silent fail — stale data remains in cache
-    }
+    })();
+    pendingRequests.set(url, entry);
+    return entry.promise;
   }
 
-  // ── Region fetching ────────────────────────────────────────────
+  function fetchViaProxy(url, proxyFn, options = {}) {
+    return fetchDirect(proxyFn(url), options);
+  }
 
-  // Normalizers that need the region code passed through
+  async function fetchFallback(region, options = {}) {
+    if (!['AB', 'BC', 'WA'].includes(region)) return null;
+    try { return await fetchDirect(`./data/cameras-${region.toLowerCase()}.json`, options); }
+    catch { return null; }
+  }
+
+  async function fetchWithRetry(url, options = {}) {
+    if (isSelfProxyUrl(url)) return fetchDirect(url, options);
+    for (const proxyFn of CORS_PROXIES) {
+      try { return await fetchViaProxy(url, proxyFn, options); }
+      catch (e) { if (options.signal?.aborted) throw e; }
+    }
+    return fetchDirect(url, options);
+  }
+
   const REGION_NORMALIZERS = { normalizeIBI: true, normalizeArcGIS: true };
-
   function getNormalizer(region) {
     const entry = CAMERA_REGISTRY[region];
-    if (!entry) return (d) => [];
-    const fn = Cameras[entry.norm];
-    if (!fn) return (d) => [];
-    return REGION_NORMALIZERS[entry.norm] ? (d) => fn(d, region) : fn;
+    const fn = entry && Cameras[entry.norm];
+    return raw => {
+      try {
+        const rows = value => Array.isArray(value) ? value.filter(row => row && typeof row === 'object') : value;
+        let clean = rows(raw);
+        if (clean && typeof clean === 'object' && !Array.isArray(clean)) {
+          clean = { ...clean };
+          for (const key of ['webcams', 'features', 'data', 'results']) if (Array.isArray(clean[key])) clean[key] = rows(clean[key]);
+        }
+        const cameras = fn ? (REGION_NORMALIZERS[entry.norm] ? fn(clean, region) : fn(clean)) : [];
+        return cameras.filter(cam => Number.isFinite(Number(cam.lat)) && Number.isFinite(Number(cam.lon)) &&
+          Math.abs(Number(cam.lat)) <= 90 && Math.abs(Number(cam.lon)) <= 180)
+          .map(cam => ({ ...cam, lat: Number(cam.lat), lon: Number(cam.lon),
+            imageUrl: imageUrl(cam.imageUrl), thumbnailUrl: imageUrl(cam.thumbnailUrl) }));
+      } catch { return []; }
+    };
   }
 
-  // Generic fetch for a region: stale-while-revalidate pattern
-  async function fetchRegion(region, endpoint, normalizer) {
-    const cached = getCachedData(region);
-
-    // Fresh cache — return immediately
-    if (cached && cached.fresh) {
-      return { data: normalizer(cached.data), fromCache: true };
-    }
-
-    // Stale cache exists — return it but refresh in background
-    if (cached && !cached.fresh) {
-      refreshRegion(region, endpoint).catch(() => {});
-      return { data: normalizer(cached.data), fromCache: true, stale: true };
-    }
-
-    // No cache at all — must fetch
+  function imageUrl(value) {
+    if (!value) return '';
     try {
-      const raw = await fetchWithRetry(endpoint);
-      const normalized = normalizer(raw);
-      if (normalized.length > 0) {
-        setCachedData(region, raw);
-        return { data: normalized, fromCache: false };
-      }
-      // API returned empty data — fall through to fallback
-      console.warn(`${region} API returned empty data, trying fallback`);
-    } catch (e) {
-      console.warn(`${region} API failed, trying fallback:`, e.message);
-    }
-    const fallback = await fetchFallback(region);
-    if (fallback) {
-      setCachedData(region, fallback);
-      return { data: normalizer(fallback), fromCache: true };
-    }
-    return { data: [], fromCache: true, error: 'All attempts failed' };
+      const url = new URL(value);
+      return ['https:', 'http:'].includes(url.protocol) ? url.href.replace(/^http:/, 'https:') : '';
+    } catch { return ''; }
   }
 
   // Store route geometry for California district optimization
   let _currentRouteGeometry = null;
   function setRouteGeometry(geometry) { _currentRouteGeometry = geometry; }
 
-  // Fetch a single registered region
-  async function fetchRegisteredRegion(region) {
+  // Validate each candidate before accepting it. An HTTP 200 error object
+  // must not hide a usable secondary endpoint or poison a saved catalog.
+  async function fetchRegisteredRegion(region, options = {}) {
     const entry = CAMERA_REGISTRY[region];
-    if (!entry) return { data: [], fromCache: true, error: 'Unknown region' };
-
     const normalizer = getNormalizer(region);
-
-    // Special case: California multi-district
-    if (entry.multiDistrict && region === 'CA') {
-      return fetchCalifornia(normalizer, _currentRouteGeometry);
-    }
-
-    // IBI 511: keyless aggregate via the worker first, then the public API
-    // (which only works if a key is ever configured upstream)
+    if (entry.multiDistrict) return fetchCalifornia(normalizer, _currentRouteGeometry, options);
     const ibiUrl = ibiAggregateUrl(entry.url, 'cameras');
-    if (ibiUrl) {
-      return fetchRegionMultiUrl(region, [ibiUrl, entry.url], normalizer);
-    }
-
-    // Support entries with multiple fallback URLs
-    if (entry.urls) {
-      return fetchRegionMultiUrl(region, entry.urls, normalizer);
-    }
-    return fetchRegion(region, entry.url, normalizer);
-  }
-
-  // Try worker-backed URLs first, then direct URLs as a fallback.
-  // Returns raw data on success, null if all attempts fail.
-  async function tryUrlsTwoPhase(urls, region) {
-    const label = region || 'multi-url';
-    const errors = [];
-    // Try each worker-backed endpoint before attempting cross-origin DOT URLs.
-    for (const url of urls) {
+    const urls = ibiUrl ? [ibiUrl, entry.url] : (entry.urls || [entry.url]);
+    const attempts = urls.map(url => isSelfProxyUrl(url) || !CORS_PROXIES.length ? url : CORS_PROXIES[0](url));
+    if (CORS_PROXIES.length) attempts.push(...urls.filter(url => !isSelfProxyUrl(url)));
+    for (const url of attempts) {
+      if (options.signal?.aborted) break;
       try {
-        const data = isSelfProxyUrl(url) ? await fetchDirect(url)
-          : CORS_PROXIES.length ? await fetchViaProxy(url, CORS_PROXIES[0])
-            : await fetchDirect(url);
-        if (data) return data;
-      } catch (e) {
-        errors.push(`worker ${url.split('?')[0]}: ${e.message}`);
-      }
-    }
-    if (CORS_PROXIES.length) {
-      for (const url of urls) {
-        if (isSelfProxyUrl(url)) continue;
-        try {
-          const data = await fetchDirect(url);
-          if (data) return data;
-        } catch (e) {
-          errors.push(`direct ${url.split('?')[0]}: ${e.message}`);
+        const raw = await fetchDirect(url, options);
+        const data = normalizer(raw);
+        if (data.length) {
+          const ts = responseTimes.has(raw) ? responseTimes.get(raw) : Date.now();
+          setCachedData(region, raw, ts);
+          return { data, fromCache: responseTimes.has(raw), stale: Date.now() - ts >= CACHE_DURATION };
         }
-      }
+      } catch { /* next endpoint, within the same regional deadline */ }
     }
-    console.warn(`[${label}] All fetch attempts failed:`, errors.join('; '));
-    return null;
+    return { data: [], fromCache: true, error: 'Camera service unavailable' };
   }
 
-  async function fetchRegionMultiUrl(region, urls, normalizer) {
-    const cached = getCachedData(region);
-    if (cached && cached.fresh) {
-      const data = normalizer(cached.data);
-      if (data.length === 0) {
-        // Cached data normalized to nothing — cache is corrupt, clear it and refetch
-        console.warn(`[${region}] Fresh cache normalized to 0 cameras, clearing and refetching`);
-        memCache[region] = null;
-        try { localStorage.removeItem(`${CACHE_KEY}_${region}`); } catch (e) { /* ignore */ }
-      } else {
-        return { data, fromCache: true };
+  async function fetchCalifornia(normalizer, geometry, options) {
+    const districts = CA_DISTRICTS.filter(d => !geometry?.length || geometry.some(p =>
+      p.lat >= d.lat[0] && p.lat <= d.lat[1] && p.lon >= d.lon[0] && p.lon <= d.lon[1]));
+    const rawByDistrict = new Map();
+    let next = 0;
+    async function worker() {
+      while (next < districts.length && !options.signal?.aborted) {
+        const d = districts[next++];
+        const key = `CA_D${d.id}`;
+        const cached = getCachedData(key);
+        if (cached) rawByDistrict.set(d.id, cached);
+        if (cached?.fresh && !options.force) continue;
+        try {
+          const raw = await fetchWithRetry(d.url, options);
+          const items = Array.isArray(raw) ? raw : raw.data;
+          const rows = Array.isArray(items) ? items.filter(Boolean).map(item => ({ ...item, _tripcamsDistrict: d.id })) : [];
+          if (normalizer(rows).length) {
+            const ts = responseTimes.has(raw) ? responseTimes.get(raw) : Date.now();
+            setCachedData(key, rows, ts);
+            rawByDistrict.set(d.id, { data: rows, ts });
+          }
+        } catch { /* keep this district's saved cameras */ }
       }
     }
-    if (cached && !cached.fresh) {
-      const data = normalizer(cached.data);
-      if (data.length > 0) {
-        // Stale cache has usable data — return it, refresh in background
-        tryUrlsTwoPhase(urls, region).then(raw => { if (raw) setCachedData(region, raw); });
-        return { data, fromCache: true, stale: true };
-      }
-      // Stale cache normalized to 0 — don't return empty, fall through to fetch
-      console.warn(`[${region}] Stale cache normalized to 0 cameras, refetching`);
-    }
-    // No cache (or corrupt cache) — must fetch
-    const raw = await tryUrlsTwoPhase(urls, region);
-    if (raw) {
-      const data = normalizer(raw);
-      if (data.length > 0) {
-        setCachedData(region, raw);
-        return { data, fromCache: false };
-      }
-      console.warn(`[${region}] API returned data but normalized to 0 cameras`);
-    }
-    console.warn(`[${region}] All API URLs failed or returned bad data, using fallback`);
-    const fallback = await fetchFallback(region);
-    if (fallback) {
-      const data = normalizer(fallback);
-      if (data.length > 0) {
-        setCachedData(region, fallback);
-        return { data, fromCache: true };
-      }
-      console.warn(`[${region}] Fallback file also normalized to 0 cameras`);
-    }
-    return { data: [], fromCache: true, error: 'All endpoints failed' };
+    await Promise.allSettled(Array.from({ length: Math.min(3, districts.length) }, worker));
+    const entries = [...rawByDistrict.values()];
+    const raw = entries.flatMap(entry => entry.data);
+    const allSaved = CA_DISTRICTS.map(d => getCachedData(`CA_D${d.id}`)).filter(Boolean);
+    if (allSaved.length) setCachedData('CA', allSaved.flatMap(e => e.data), Math.min(...allSaved.map(e => e.ts)));
+    const stale = entries.length < districts.length || entries.some(e => Date.now() - e.ts >= CACHE_DURATION);
+    return { data: normalizer(raw), fromCache: stale, stale, ...(stale ? { error: 'Some camera districts are unavailable' } : {}) };
   }
 
-  // California: fetch only relevant districts, merge results
-  async function fetchCalifornia(normalizer, routeGeometry) {
-    const cached = getCachedData('CA');
-    if (cached && cached.fresh) {
-      return { data: normalizer(cached.data), fromCache: true };
-    }
-
-    // Determine which districts to fetch based on route geometry
-    let districts = CA_DISTRICTS;
-    if (routeGeometry && routeGeometry.length > 0) {
-      districts = CA_DISTRICTS.filter(d => {
-        // Check if any route point falls within district bounds
-        for (let i = 0; i < routeGeometry.length; i += Math.max(1, Math.floor(routeGeometry.length / 50))) {
-          const p = routeGeometry[i];
-          if (p.lat >= d.lat[0] && p.lat <= d.lat[1] && p.lon >= d.lon[0] && p.lon <= d.lon[1]) {
-            return true;
+  // Paint saved catalogs first; publish the network refresh to the same
+  // subscriber instead of silently changing localStorage behind the UI.
+  async function fetchProgressive(onRegion, neededRegions, options = {}) {
+    const regions = [...(neededRegions || Object.keys(CAMERA_REGISTRY))].filter(r => CAMERA_REGISTRY[r]);
+    const requestScope = options.signal || {};
+    const publish = (region, result) => { if (!options.signal?.aborted) onRegion(region, result); };
+    let next = 0;
+    async function worker() {
+      while (next < regions.length && !options.signal?.aborted) {
+        const region = regions[next++];
+        const normalizer = getNormalizer(region);
+        const cached = getCachedData(region);
+        let saved = cached ? normalizer(cached.data) : [];
+        if (saved.length) publish(region, { data: saved, fromCache: true, stale: !cached.fresh });
+        else {
+          const raw = await fetchFallback(region, { signal: options.signal });
+          if (raw) {
+            saved = normalizer(raw);
+            if (saved.length) {
+              setCachedData(region, raw, 0); // bundled catalogs are never fresh API data
+              publish(region, { data: saved, fromCache: true, stale: true });
+            }
           }
         }
-        return false;
-      });
-      if (districts.length === 0) districts = CA_DISTRICTS; // fallback to all
-    }
-
-    if (cached && !cached.fresh) {
-      // Stale — return stale, refresh in background
-      Promise.allSettled(districts.map(d => fetchWithRetry(d.url).catch(() => null)))
-        .then(results => {
-          const merged = results.flatMap(r => r.status === 'fulfilled' && r.value ? (Array.isArray(r.value) ? r.value : (r.value.data || [])) : []);
-          if (merged.length > 0) setCachedData('CA', merged);
-        });
-      return { data: normalizer(cached.data), fromCache: true, stale: true };
-    }
-
-    // No cache — fetch districts
-    try {
-      const results = await Promise.allSettled(districts.map(d => fetchWithRetry(d.url)));
-      const merged = results.flatMap(r => r.status === 'fulfilled' && r.value ? (Array.isArray(r.value) ? r.value : (r.value.data || [])) : []);
-      if (merged.length > 0) setCachedData('CA', merged);
-      return { data: normalizer(merged), fromCache: false };
-    } catch (e) {
-      const fallback = await fetchFallback('CA');
-      if (fallback) {
-        setCachedData('CA', fallback);
-        return { data: normalizer(fallback), fromCache: true };
-      }
-      return { data: [], fromCache: true, error: e.message };
-    }
-  }
-
-  // ── Progressive fetching ───────────────────────────────────────
-
-  // Fetch regions progressively, calling onRegion as each completes.
-  // Deduplicates by URL so multi-state APIs (e.g., newengland511 for VT/NH/ME)
-  // are only fetched once, with the result fanned out to all matching regions.
-  async function fetchProgressive(onRegion, neededRegions) {
-    const regions = neededRegions
-      ? [...neededRegions].filter(r => CAMERA_REGISTRY[r])
-      : Object.keys(CAMERA_REGISTRY);
-
-    if (regions.length === 0) return;
-
-    // Group regions that share the same URL so we fetch once per unique endpoint.
-    const urlToRegions = new Map();
-    const uniqueRegions = [];
-    for (const key of regions) {
-      const entry = CAMERA_REGISTRY[key];
-      const url = entry.url || (entry.urls && entry.urls[0]) || key;
-      if (urlToRegions.has(url)) {
-        urlToRegions.get(url).push(key);
-      } else {
-        urlToRegions.set(url, [key]);
-        uniqueRegions.push(key); // first region for this URL does the fetch
+        if (options.signal?.aborted) return;
+        if ((navigator.onLine === false && saved.length) || (saved.length && cached?.fresh && !options.force && region !== 'CA')) continue;
+        const controller = new AbortController();
+        const abort = () => controller.abort();
+        options.signal?.addEventListener('abort', abort, { once: true });
+        const timer = setTimeout(abort, isSlowConnection() ? 18000 : 12000);
+        try {
+          const result = await fetchRegisteredRegion(region, { ...options, signal: controller.signal, requestScope });
+          publish(region, result.data.length ? result : { ...result, data: saved, stale: true });
+        } finally {
+          clearTimeout(timer);
+          options.signal?.removeEventListener('abort', abort);
+        }
       }
     }
-
-    // Keep the concurrency limit, but start the next region as soon as a slot
-    // opens rather than waiting for the slowest region in an entire batch.
-    const concurrency = isSlowConnection() ? 3 : 8;
-    let next = 0;
-    async function fetchNext() {
-      while (next < uniqueRegions.length) {
-        const key = uniqueRegions[next++];
-        await fetchRegisteredRegion(key)
-          .then(r => { onRegion(key, r); return r; })
-          .catch(e => { onRegion(key, { data: [], fromCache: true, error: e.message }); });
-      }
-    }
-    await Promise.allSettled(Array.from({ length: Math.min(concurrency, uniqueRegions.length) }, fetchNext));
+    await Promise.allSettled(Array.from({ length: Math.min(isSlowConnection() ? 3 : 6, regions.length) }, worker));
   }
 
   // Return cached data synchronously for instant display (no network)
@@ -763,16 +619,15 @@ const API = (() => {
 
   let _regionBounds = null;
 
+  let pendingBounds = null;
   async function loadRegionBounds() {
     if (_regionBounds) return _regionBounds;
-    try {
-      const resp = await fetch('data/region-bounds.json');
-      if (resp.ok) {
-        _regionBounds = await resp.json();
-        return _regionBounds;
-      }
-    } catch (e) { /* ignore */ }
-    return null;
+    if (!pendingBounds) {
+      pendingBounds = fetchDirect('data/region-bounds.json')
+        .then(data => (_regionBounds = data)).catch(() => null)
+        .finally(() => { pendingBounds = null; });
+    }
+    return pendingBounds;
   }
 
   // Given OSRM route geometry (array of {lat, lon}), determine which
@@ -786,7 +641,7 @@ const API = (() => {
     const supported = getSupportedRegions();
 
     // Sample every Nth point for performance (at least 50 samples)
-    const step = Math.max(1, Math.floor(geometry.length / 50));
+    const step = 1; // do not skip brief crossings into small regions
 
     // Build flat list of region bounds for iteration
     const allRegions = [];
@@ -823,6 +678,12 @@ const API = (() => {
   const GEOCODE_CACHE = new Map(); // query -> results (session-only)
   let _geocodeAbort = null;
 
+  function cancelGeocode() { _geocodeAbort?.abort(); }
+  function rememberGeocode(key, value) {
+    GEOCODE_CACHE.set(key, value);
+    if (GEOCODE_CACHE.size > 80) GEOCODE_CACHE.delete(GEOCODE_CACHE.keys().next().value);
+  }
+
   // Bounding box for US + Canada
   const NA_BOUNDS = { latMin: 24.5, latMax: 72.0, lonMin: -170.0, lonMax: -50.0 };
 
@@ -854,14 +715,12 @@ const API = (() => {
     }
 
     try {
-      const resp = await fetch(`${PHOTON_URL}/api/?${params}`, { signal: _geocodeAbort.signal });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const data = await resp.json();
+      const data = await fetchWithRetry(`${PHOTON_URL}/api/?${params}`, { signal: _geocodeAbort.signal });
 
       let results = (data.features || [])
         .filter(f => {
           const c = f.geometry?.coordinates;
-          if (!c) return false;
+          if (!c || !['us', 'ca'].includes(f.properties?.countrycode?.toLowerCase())) return false;
           // Filter to North America bounding box
           return c[1] >= NA_BOUNDS.latMin && c[1] <= NA_BOUNDS.latMax &&
                  c[0] >= NA_BOUNDS.lonMin && c[0] <= NA_BOUNDS.lonMax;
@@ -877,7 +736,7 @@ const API = (() => {
         return true;
       });
 
-      GEOCODE_CACHE.set(cacheKey, results);
+      rememberGeocode(cacheKey, results);
       return results;
     } catch (e) {
       if (e.name === 'AbortError') return []; // Cancelled, not an error
@@ -904,9 +763,7 @@ const API = (() => {
     }
 
     try {
-      const resp = await fetch(`${PHOTON_URL}/api/?${params}`, { signal: _geocodeAbort.signal });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const data = await resp.json();
+      const data = await fetchWithRetry(`${PHOTON_URL}/api/?${params}`, { signal: _geocodeAbort.signal });
 
       // Extract city from each result and deduplicate
       const citySet = new Map(); // "city|state" -> location
@@ -939,7 +796,7 @@ const API = (() => {
       }
 
       const results = [...citySet.values()].slice(0, 5);
-      GEOCODE_CACHE.set(cacheKey, results);
+      rememberGeocode(cacheKey, results);
       return results;
     } catch (e) {
       if (e.name === 'AbortError') return [];
@@ -953,9 +810,7 @@ const API = (() => {
     if (GEOCODE_CACHE.has(cacheKey)) return GEOCODE_CACHE.get(cacheKey);
 
     try {
-      const resp = await fetch(`${PHOTON_URL}/reverse?lat=${lat.toFixed(6)}&lon=${lon.toFixed(6)}`);
-      if (!resp.ok) return null;
-      const data = await resp.json();
+      const data = await fetchWithRetry(`${PHOTON_URL}/reverse?lat=${lat.toFixed(6)}&lon=${lon.toFixed(6)}`);
       const features = data.features || [];
       if (features.length === 0) return null;
 
@@ -969,7 +824,7 @@ const API = (() => {
           result.lat = lat;
           result.lon = lon;
           result.source = 'geolocation';
-          GEOCODE_CACHE.set(cacheKey, result);
+          rememberGeocode(cacheKey, result);
           return result;
         }
       }
@@ -1048,7 +903,9 @@ const API = (() => {
     getSupportedRegions,
     getRegionsForRoute,
     loadRegionBounds,
+    loadRouteData: () => fetchDirect('data/route.json'),
     fetchGeocode,
+    cancelGeocode,
     fetchGeocodeFallback,
     reverseGeocode,
     setRouteGeometry,

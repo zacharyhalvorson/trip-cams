@@ -11,7 +11,7 @@ Trip Cams is a progressive web app that shows real-time highway camera feeds alo
 - **Route anywhere** — enter any origin and destination via search, or choose a predefined corridor (Northern, Southern, Lethbridge Spur). Routes are computed using OSRM road geometry
 - **35 camera regions** — live feeds from 11 Canadian provinces/territories and 24 US states, with cameras detected automatically based on your route
 - **Smart corridor filtering** — 1 km buffer along OSRM road geometry for precise camera matching; falls back to 25 km for predefined routes or 5 km for straight-line segments
-- **Interactive map** with clustered markers, satellite view toggle, and route polyline with traffic coloring
+- **Interactive map** with clustered markers, satellite view toggle, and route polyline
 - **Synced map + list** — scroll the camera list and the map follows, or pan the map and the list scrolls to the nearest camera
 - **Progressive loading** — camera regions fetch in parallel and render as they arrive
 - **Works offline** — service worker caches cameras, images, and map tiles so the app stays usable on spotty highway connections
@@ -39,11 +39,10 @@ Then open [http://localhost:8000](http://localhost:8000).
 Run the offline route coverage and interaction regression checks before deploying:
 
 ```bash
-node tests/coverage.test.js
-node --test tests/regression.test.js
+node --test tests/*.test.js
 ```
 
-GitHub Pages deployment runs both checks automatically. When changing JavaScript,
+GitHub Pages deployment runs all checks automatically. When changing JavaScript,
 bump `CACHE_NAME` in `sw.js` so installed copies receive the update.
 
 ## Project Structure
@@ -75,9 +74,29 @@ trip-cams/
 2. **Route geometry** — OSRM computes the actual road geometry; the app detects which camera regions the route passes through
 3. **Cameras load** — camera data fetches in parallel from each region's API, filtered to a tight corridor along your route
 4. **Browse conditions** — scroll through camera cards or explore the map; views stay synced
-5. **Tap a camera** — opens a full-screen modal with optional auto-refresh (every 30 seconds)
+5. **Tap a camera** — opens a full-screen modal with auto-refresh every 30 seconds while visible and online (paused on connections reported as slow)
 
-Camera data is cached with a stale-while-revalidate strategy: you see cached results immediately while fresh data loads in the background. If APIs are unreachable, bundled fallback data keeps things working.
+Camera data is cached with a progressive strategy: saved camera catalogs appear immediately and fresh results update the same view as they arrive. If APIs are unreachable, bundled fallback data keeps things working.
+
+## Using it with weak or no service
+
+Open your route while online before leaving. The app saves the shell, road geometry,
+regional camera catalogs, recently viewed camera images, and visited map tiles. Previously
+saved routes and images remain usable when requests fail. New routes and unvisited imagery
+still require service; browser storage eviction can remove saved content.
+
+A visible warning identifies offline or stale fallback data. Saved images are snapshots,
+not proof of current road conditions. Route lines show the path only; the app does not
+provide live traffic speed colors.
+
+Map libraries are bundled in `vendor/` at their existing pinned versions (Leaflet 1.9.4
+and MarkerCluster 1.5.3), with their licenses alongside them. Runtime caches have item
+limits and recover from storage quota failures. Camera requests have a regional deadline,
+can be cancelled on route changes, and publish refreshed catalogs to the current UI.
+
+The Cloudflare worker in `cors-proxy/` is deployed separately from GitHub Pages. Its
+reviewed timeout, pagination validation, and request coalescing changes require a worker
+deployment as well as the website deployment.
 
 ## Camera Data Sources
 

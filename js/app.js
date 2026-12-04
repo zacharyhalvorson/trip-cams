@@ -11,6 +11,10 @@ const App = (() => {
   let _clusterByCamId = new Map(); // camera id -> cluster index for quick lookup
   let currentWaypoints = [];
   let currentRouteGeometry = null; // Dense OSRM road geometry for precise filtering
+  let _routeLoad = null;
+  let _loadingCameras = false;
+  const _cameraSources = new Map();
+  let _savedImageAt = 0;
   let _routeGeneration = 0; // Incremented on each route change to cancel stale loads
 
   // Trailing-edge debounce that checks generation is still current before firing
@@ -40,6 +44,8 @@ const App = (() => {
   let sheetRevealed = false; // true once the sheet has been revealed (one-way)
   let sheetRevealedAt = 0;   // timestamp when sheet was last revealed (for grace period)
   let _mapInitiatedScroll = false; // true when map viewport change is scrolling the list
+  let _mapGestureVersion = 0;
+  let _geocodeGeneration = 0;
   let _userHasInteractedWithMap = false; // true after first user pan/zoom on the map
   let _focusedCameraId = null; // the camera card currently centered in the list
   let _topCameraId = null; // the camera card at the top of the visible list
@@ -89,7 +95,7 @@ const App = (() => {
     // String ID → predefined stop
     if (typeof val === 'string') return allStops.find(s => s.id === val) || null;
     // Full object → custom location
-    if (typeof val === 'object' && val.lat && val.lon) {
+    if (typeof val === 'object' && Number.isFinite(val.lat) && Number.isFinite(val.lon) && Math.abs(val.lat) <= 90 && Math.abs(val.lon) <= 180) {
       val.source = val.source || 'geocode';
       val.displayName = val.displayName || `${val.name}, ${val.region}`;
       return val;
@@ -103,10 +109,19 @@ const App = (() => {
     } catch (e) { /* ignore */ }
   }
 
+  function validRouteData(data) {
+    return data && data.routes && typeof data.routes === 'object' && Object.values(data.routes).length > 0 &&
+      Object.values(data.routes).every(route => Array.isArray(route.stops) && route.stops.length > 1 && route.stops.every(stop =>
+        typeof stop.id === 'string' && Number.isFinite(stop.lat) && Number.isFinite(stop.lon)));
+  }
+
   function loadRouteData() {
     try {
       const stored = localStorage.getItem(ROUTE_DATA_KEY);
-      if (stored) return JSON.parse(stored).data;
+      if (stored) {
+        const data = JSON.parse(stored).data;
+        return validRouteData(data) ? data : null;
+      }
     } catch (e) { /* ignore */ }
     return null;
   }
@@ -208,8 +223,12 @@ const App = (() => {
         dom.sheet.classList.remove('peeking');
         dom.sheet.classList.add('revealed');
         dom.cameraList.style.overflowY = '';
-      } else if (!sheetRevealed) {
-        dom.cameraList.style.overflowY = 'hidden';
+      } else {
+        document.body.classList.toggle('sheet-expanded', sheetRevealed);
+        dom.sheet.classList.toggle('revealed', sheetRevealed);
+        dom.sheet.classList.toggle('peeking', !sheetRevealed);
+        dom.mapContainer.style.height = sheetRevealed ? '20vh' : '';
+        dom.cameraList.style.overflowY = sheetRevealed ? '' : 'hidden';
       }
     }
     syncLayout();
@@ -219,7 +238,9 @@ const App = (() => {
     for (const evt of ['mousedown', 'touchstart', 'wheel']) {
       dom.mapContainer.addEventListener(evt, () => {
         _userHasInteractedWithMap = true;
-      }, { once: true, passive: true });
+        _mapGestureVersion++;
+        TripMap.cancelPendingMoves();
+      }, { passive: true });
     }
 
     // Sync camera list when user pans/zooms the map
@@ -256,9 +277,9 @@ const App = (() => {
     }
 
     // Fetch fresh route.json in background — update if different
-    fetch('data/route.json')
-      .then(resp => resp.json())
+    API.loadRouteData()
       .then(freshData => {
+        if (!validRouteData(freshData)) throw new Error('Invalid route data');
         const hadRouteData = !!routeData;
         routeData = freshData;
         saveRouteData(routeData);
@@ -331,6 +352,15 @@ const App = (() => {
       // Refresh the location dot without disturbing the area being inspected.
       document.addEventListener('visibilitychange', refreshLocationOnResume);
     }
+
+    // Refresh age labels without refetching catalogs or moving the map.
+    setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
+      for (const label of document.querySelectorAll('[data-updated]')) {
+        const value = label.dataset.updated;
+        label.textContent = formatTimeSince(/^\d+$/.test(value) ? Number(value) : value);
+      }
+    }, 60000);
 
     // Online/offline detection
     updateOnlineStatus();
@@ -453,7 +483,11 @@ const App = (() => {
     dom.updateBtn.addEventListener('click', _applyUpdate);
 
     // Online/offline
-    window.addEventListener('online', updateOnlineStatus);
+    window.addEventListener('online', () => {
+      _savedImageAt = 0;
+      updateOnlineStatus();
+      if (_routeLoad) loadCamerasForGeometry(_routeGeneration, true);
+    });
     window.addEventListener('offline', updateOnlineStatus);
 
     // Browser back/forward for camera hash + incident hash
@@ -476,6 +510,7 @@ const App = (() => {
   // ── Route Selection ──────────────────────────────────────────
 
   function openDropdown(target) {
+    _geocodeGeneration++;
     dropdownTarget = target;
     dom.dropdown.classList.add('active');
     dom.dropdownOverlay.classList.add('active');
@@ -485,19 +520,24 @@ const App = (() => {
   }
 
   function closeDropdown() {
+    _geocodeGeneration++;
+    clearTimeout(_geocodeDebounceTimer);
+    API.cancelGeocode();
     dom.dropdown.classList.remove('active');
     dom.dropdownOverlay.classList.remove('active');
     dropdownTarget = null;
   }
 
   function onDropdownInput() {
+    const generation = ++_geocodeGeneration;
+    API.cancelGeocode();
     const q = dom.dropdownSearch.value.trim();
     renderDropdownList(q);
 
     // Debounced geocoding for 2+ chars
     clearTimeout(_geocodeDebounceTimer);
     if (q.length >= 2) {
-      _geocodeDebounceTimer = setTimeout(() => triggerGeocode(q), 300);
+      _geocodeDebounceTimer = setTimeout(() => triggerGeocode(q, generation), 300);
     }
   }
 
@@ -537,7 +577,7 @@ const App = (() => {
     if (extraClass) li.className = extraClass;
     const regionClass = stop.region || '';
     const displayRegion = stop.displayName ? stop.region : stop.region;
-    li.innerHTML = `<span class="city-name">${stop.name}</span><span class="city-region ${regionClass}">${displayRegion}</span>`;
+    li.innerHTML = `<span class="city-name">${_esc(stop.name)}</span><span class="city-region ${_esc(regionClass)}">${_esc(displayRegion)}</span>`;
     li.addEventListener('click', () => selectStop(stop));
     li.addEventListener('keydown', (e) => { if (e.key === 'Enter') selectStop(stop); });
     return li;
@@ -556,7 +596,7 @@ const App = (() => {
       const li = document.createElement('li');
       li.tabIndex = 0;
       li.className = 'location-option';
-      li.innerHTML = `<svg class="location-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg><span class="city-name">Current Location</span><span class="city-region ${locRegion}">${locName}</span>`;
+      li.innerHTML = `<svg class="location-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg><span class="city-name">Current Location</span><span class="city-region ${_esc(locRegion)}">${_esc(locName)}</span>`;
       li.addEventListener('click', () => selectCurrentLocation());
       li.addEventListener('keydown', (e) => { if (e.key === 'Enter') selectCurrentLocation(); });
       dom.dropdownList.appendChild(li);
@@ -601,25 +641,27 @@ const App = (() => {
     }
   }
 
-  async function triggerGeocode(query) {
+  async function triggerGeocode(query, generation) {
     const biasLat = userLocation?.lat;
     const biasLon = userLocation?.lon;
 
     let results = await API.fetchGeocode(query, biasLat, biasLon);
+
+    if (generation !== _geocodeGeneration || !dom.dropdown.classList.contains('active') || dom.dropdownSearch.value.trim().toLowerCase() !== query.toLowerCase()) return;
 
     // Address fallback: if no city/town results, try broader search
     if (results.length === 0) {
       results = await API.fetchGeocodeFallback(query, biasLat, biasLon);
     }
 
+    // Check if dropdown is still open and query still matches
+    if (generation !== _geocodeGeneration || !dom.dropdown.classList.contains('active')) return;
+    const currentQuery = dom.dropdownSearch.value.trim().toLowerCase();
+    if (currentQuery !== query.toLowerCase()) return;
+
     // Remove loading indicator
     const loading = document.getElementById('geocodeLoading');
     if (loading) loading.remove();
-
-    // Check if dropdown is still open and query still matches
-    if (!dom.dropdown.classList.contains('active')) return;
-    const currentQuery = dom.dropdownSearch.value.trim().toLowerCase();
-    if (currentQuery !== query.toLowerCase()) return;
 
     if (results.length === 0) return;
 
@@ -641,6 +683,7 @@ const App = (() => {
 
   function selectCurrentLocation() {
     if (!userLocation) return;
+    _prefsOrHashSetOrigin = true;
     const city = userLocation.city;
     const stop = city || {
       id: `current-${Date.now()}`,
@@ -653,7 +696,7 @@ const App = (() => {
       displayName: 'Current Location',
     };
     stop.source = 'geolocation';
-    stop.displayName = city?.displayName || `${stop.name}, ${stop.region}`.replace(/, $/, '') || 'Current Location';
+    stop.displayName = city?.displayName || `${_esc(stop.name)}, ${stop.region}`.replace(/, $/, '') || 'Current Location';
 
     if (dropdownTarget === 'from') {
       fromStop = stop;
@@ -671,6 +714,7 @@ const App = (() => {
   }
 
   function selectStop(stop) {
+    _prefsOrHashSetOrigin = true;
     // Accept either a stop object or a stop ID
     if (typeof stop === 'string') {
       stop = allStops.find(s => s.id === stop);
@@ -695,6 +739,7 @@ const App = (() => {
   }
 
   function swapStops() {
+    _prefsOrHashSetOrigin = true;
     const temp = fromStop;
     fromStop = toStop;
     toStop = temp;
@@ -738,6 +783,10 @@ const App = (() => {
     if (!fromStop || !toStop) return;
 
     const customRoute = _isCustomRoute();
+    _routeLoad?.controller.abort();
+    _routeLoad = { controller: new AbortController(), loading: new Set(), loaded: new Set() };
+    _cameraSources.clear();
+    _savedImageAt = 0;
     const generation = ++_routeGeneration; // Cancel any in-flight loads from previous route
 
     // Reset incident baseline for new route — next poll will seed the
@@ -753,10 +802,16 @@ const App = (() => {
     }
 
     currentRouteGeometry = null; // Reset until OSRM geometry loads
+    API.setRouteGeometry(null);
     _lastFilteredIds = ''; // Reset so filters re-render for new route
     _hasZoomedForScroll = false; // Reset so map auto-zooms to visible cameras
     TripMap.drawRoute(currentWaypoints);
-    TripMap.fitToRoute(currentWaypoints, { paddingBottom: sheetPeekPadding() });
+    const viewKey = currentWaypoints.map(p => `${p.lat},${p.lon}`).join('|') + `:${fromStop.id}:${toStop.id}`;
+    const restored = TripMap.setViewKey(viewKey, generation === 1);
+    if (restored) {
+      _userHasInteractedWithMap = true;
+      _hasZoomedForScroll = true;
+    } else TripMap.fitToRoute(currentWaypoints, { paddingBottom: sheetPeekPadding() });
 
     // Fetch precise OSRM road geometry for filtering (in parallel with camera loading)
     TripMap.fetchRoadGeometry(currentWaypoints)
@@ -766,9 +821,12 @@ const App = (() => {
         currentRouteGeometry = latlngs.map(p => ({ lat: p[0], lon: p[1] }));
         // Share geometry with API for California district optimization
         API.setRouteGeometry(currentRouteGeometry);
-        // Re-filter with precise geometry and tight buffer
+        // Road geometry may pass through regions missed by the straight line.
+        _incidentReducedPath = null;
+        _incidentRegions = null;
         _lastFilteredIds = '';
         applyFilters();
+        loadCamerasForGeometry(generation);
       })
       .catch(e => {
         if (generation !== _routeGeneration) return;
@@ -779,84 +837,60 @@ const App = (() => {
   // Interpolate points along a straight line for rough region detection
   // when OSRM geometry isn't available yet
   function _interpolateWaypoints(waypoints, numPoints) {
-    if (waypoints.length >= numPoints) return waypoints;
+    if (waypoints.length >= numPoints || waypoints.length < 2) return waypoints;
     const result = [];
-    const a = waypoints[0], b = waypoints[waypoints.length - 1];
-    for (let i = 0; i <= numPoints; i++) {
-      const t = i / numPoints;
-      result.push({ lat: a.lat + t * (b.lat - a.lat), lon: a.lon + t * (b.lon - a.lon) });
+    const count = Math.max(1, Math.ceil(numPoints / (waypoints.length - 1)));
+    for (let i = 0; i < waypoints.length - 1; i++) {
+      const a = waypoints[i], b = waypoints[i + 1];
+      for (let j = 0; j < count; j++) {
+        const t = j / count;
+        result.push({ lat: a.lat + t * (b.lat - a.lat), lon: a.lon + t * (b.lon - a.lon) });
+      }
     }
+    result.push(waypoints[waypoints.length - 1]);
     return result;
   }
 
   // Primary camera loading path for custom routes. Called immediately with
   // straight-line waypoints, then OSRM geometry re-filters when it arrives.
-  async function loadCamerasForGeometry(generation) {
+  async function loadCamerasForGeometry(generation, force = false) {
+    const state = _routeLoad;
+    if (!state || state.controller.signal.aborted) return;
     try {
-      const filterPath = currentRouteGeometry || currentWaypoints;
-      if (!filterPath || filterPath.length === 0) return;
-      // Interpolate sparse waypoints so region detection finds intermediate regions
-      const regionPath = filterPath.length < 10 ? _interpolateWaypoints(filterPath, 20) : filterPath;
-
-      // Show cached cameras instantly while region detection hits the network
-      const cachedCameras = API.getCachedImmediate(null);
-      if (cachedCameras && generation === _routeGeneration) {
-        allCameras = cachedCameras;
-        _lastFilteredIds = '';
-        applyFilters();
-        dom.skeletonList.classList.add('hidden');
-      }
-
-      const neededRegions = await API.getRegionsForRoute(regionPath);
-      if (generation !== _routeGeneration) return; // Route changed while detecting regions
-      if (neededRegions.size === 0) {
-        _lastFilteredIds = '';
-        applyFilters();
-        dom.skeletonList.classList.add('hidden');
-        return;
-      }
-
-      // Force re-render since we have new geometry
-      _lastFilteredIds = '';
-
-      // Fetch cameras for detected regions
-      let freshCameras = cachedCameras || [];
-      const debounce = _debouncedApplyFilters(generation, 150);
+      const path = currentRouteGeometry || currentWaypoints;
+      if (!path?.length) return;
+      const detectionPath = path.length < 10 ? _interpolateWaypoints(path, 50) : path;
+      const detected = await API.getRegionsForRoute(detectionPath);
+      if (generation !== _routeGeneration) return;
+      const regions = new Set([fromStop?.region, ...detected, toStop?.region].filter(r => API.hasRegion(r)));
+      const needed = new Set([...regions].filter(r => !state.loading.has(r) && (force || !state.loaded.has(r))));
+      if (!needed.size) { _loadingCameras = state.loading.size > 0; return; }
+      needed.forEach(r => state.loading.add(r));
+      _loadingCameras = true;
+      const debounce = _debouncedApplyFilters(generation, 100);
       await API.fetchProgressive((region, result) => {
-        if (generation !== _routeGeneration) return; // Stale
+        if (generation !== _routeGeneration) return;
+        _cameraSources.set(region, result);
         if (result.data?.length) {
-          freshCameras = freshCameras.filter(cam => cam.region !== region).concat(result.data);
+          const next = new Map(allCameras.filter(c => c.region !== region).map(c => [c.id, c]));
+          result.data.forEach(c => next.set(c.id, c));
+          allCameras = [...next.values()];
         }
-        allCameras = freshCameras;
-        _lastFilteredIds = ''; // Force re-filter with each new batch
         debounce.schedule();
-      }, neededRegions);
+        updateOnlineStatus();
+      }, needed, { signal: state.controller.signal, force });
       debounce.flush();
-
-      if (generation !== _routeGeneration) return; // Route changed during fetch
-      if (freshCameras.length > 0) {
-        // Deduplicate cameras from multi-state APIs (e.g., newengland511 covers VT/NH/ME).
-        // When a route crosses multiple states served by the same API, the same physical
-        // cameras get fetched once per state with different region prefixes. Dedup by lat/lon.
-        const seen = new Set();
-        allCameras = freshCameras.filter(cam => {
-          if (cam.lat == null || cam.lon == null) return true;
-          const key = `${cam.lat.toFixed(4)},${cam.lon.toFixed(4)},${cam.imageUrl}`;
-          if (seen.has(key)) return false;
-          seen.add(key);
-          return true;
-        });
-        _lastFilteredIds = '';
-      }
+      if (generation !== _routeGeneration) return;
+      needed.forEach(r => { state.loading.delete(r); state.loaded.add(r); });
+      _loadingCameras = state.loading.size > 0;
       applyFilters();
-
-      dom.skeletonList.classList.add('hidden');
-
-      // Auto-open camera from URL hash
+      if (!_loadingCameras) dom.skeletonList.classList.add('hidden');
       requestAnimationFrame(() => _openCameraFromHash());
     } catch (e) {
+      if (generation !== _routeGeneration) return;
       console.warn('Camera loading failed:', e.message);
-      _lastFilteredIds = '';
+      state.loading.clear();
+      _loadingCameras = false;
       applyFilters();
       dom.skeletonList.classList.add('hidden');
     }
@@ -941,9 +975,11 @@ const App = (() => {
     if (parts.length >= 4) {
       const lat = parseFloat(parts[0]);
       const lon = parseFloat(parts[1]);
-      const name = decodeURIComponent(parts[2]);
-      const region = parts[3];
-      if (!isNaN(lat) && !isNaN(lon)) {
+      const rawName = parts.slice(2, -1).join(',');
+      let name = rawName;
+      try { name = decodeURIComponent(rawName); } catch { /* tolerate literal percent signs */ }
+      const region = parts[parts.length - 1].toUpperCase();
+      if (Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180 && /^[A-Z]{2}$/.test(region)) {
         return {
           id: `custom-${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${region}`,
           name, region, lat, lon,
@@ -980,74 +1016,21 @@ const App = (() => {
 
   // ── Camera Loading ───────────────────────────────────────────
 
-  async function loadCameras() {
-    const generation = _routeGeneration; // Capture current generation
-
-    // Start custom routes here too, so their cached render isn't immediately
-    // cleared by a second loading path after updateRoute().
-    if (_isCustomRoute()) {
-      // Show skeleton and peek sheet immediately so user sees activity
-      dom.skeletonList.classList.remove('hidden');
-      removeCameraCards();
-      allCameras = [];
-      if (!sheetRevealed && !isWideLayout()) peekSheet();
-      return loadCamerasForGeometry(generation);
-    }
-
-    // Determine which regions the route passes through, origin region first
-    const neededRegions = new Set();
-    if (fromStop?.region && API.hasRegion(fromStop.region)) {
-      neededRegions.add(fromStop.region);
-    }
-    if (currentWaypoints.length > 0) {
-      for (const wp of currentWaypoints) {
-        if (wp.region && API.hasRegion(wp.region)) neededRegions.add(wp.region);
-      }
-    }
-
-    // ── Instant render from cache (synchronous, no network wait) ──
-    const cachedCameras = API.getCachedImmediate(neededRegions.size > 0 ? neededRegions : null);
-    if (cachedCameras) {
-      allCameras = cachedCameras;
-      applyFilters();
-    } else {
-      // No cache: show skeleton loading state
-      dom.skeletonList.classList.remove('hidden');
-      removeCameraCards();
-      allCameras = [];
-    }
-
-    // ── Background refresh: fetch fresh data and update in-place ──
-    let anyFromCache = cachedCameras != null;
-    let freshCameras = cachedCameras || [];
-
-    const debounce2 = _debouncedApplyFilters(generation, 150);
-    await API.fetchProgressive((region, result) => {
-      if (generation !== _routeGeneration) return; // Stale — route changed
-      if (result.fromCache) anyFromCache = true;
-      if (result.data?.length) {
-        freshCameras = freshCameras.filter(cam => cam.region !== region).concat(result.data);
-      }
-      allCameras = freshCameras;
-      debounce2.schedule();
-    }, neededRegions.size > 0 ? neededRegions : null);
-    debounce2.flush();
-
-    if (generation !== _routeGeneration) return; // Route changed during fetch
-
-    // Final update with all fresh data (even if we showed cached)
-    if (freshCameras.length > 0) {
-      allCameras = freshCameras;
-      applyFilters();
-    }
-
-    if (anyFromCache && !navigator.onLine) {
-      dom.offlineBanner.classList.add('visible');
-    }
-    dom.skeletonList.classList.add('hidden');
-
-    // Auto-open camera from URL hash (e.g. #camera=ab-123)
-    requestAnimationFrame(() => _openCameraFromHash());
+  async function loadCameras(force = false) {
+    const generation = _routeGeneration;
+    const saved = API.getCachedImmediate(null);
+    if (saved?.length) allCameras = saved;
+    else allCameras = [];
+    _loadingCameras = true;
+    _lastFilteredIds = '';
+    applyFilters();
+    if (!filteredCameras.length) dom.skeletonList.classList.remove('hidden');
+    if (!sheetRevealed && !isWideLayout()) peekSheet();
+    await loadCamerasForGeometry(generation, force);
+    if (generation !== _routeGeneration) return;
+    _loadingCameras = _routeLoad?.loading.size > 0;
+    applyFilters();
+    if (!_loadingCameras) dom.skeletonList.classList.add('hidden');
   }
 
   let _lastFilteredIds = ''; // Track last rendered set to skip no-op re-renders
@@ -1062,9 +1045,9 @@ const App = (() => {
     const buffer = useGeometry ? 1
       : (currentWaypoints.length > 2 ? (routeData?.corridorBuffer || 25) : 5);
 
-    // Downsample dense OSRM geometry once — 0.5km spacing is plenty for 1km buffer
-    const reducedPath = filterPath.length > 0
-      ? Cameras.downsamplePolyline(filterPath, 0.5) : filterPath;
+    // The segment index makes exact road geometry cheap to query; keep all
+    // bends for camera inclusion and reuse its positions for sorting.
+    const reducedPath = filterPath;
 
     // Filter by corridor
     let cameras = reducedPath.length > 0
@@ -1073,7 +1056,7 @@ const App = (() => {
 
     // Quick check: skip expensive sort+render if camera set hasn't changed.
     // Always re-render when empty so the "No cameras found" state can appear.
-    const idSet = cameras.map(c => c.id).join(',');
+    const idSet = JSON.stringify(cameras);
     if (cameras.length > 0 && idSet === _lastFilteredIds) {
       return; // Same cameras — no sort or DOM work needed
     }
@@ -1087,7 +1070,7 @@ const App = (() => {
     filteredCameras = cameras;
 
     // Cluster nearby cameras and sort each cluster by travel direction
-    const sortPath = filterPath.length > 0 ? filterPath : currentWaypoints;
+    const sortPath = reducedPath.length > 0 ? reducedPath : currentWaypoints;
     // Detect if user is traveling opposite to the waypoint order.
     // Waypoints are always in geographic route order; if fromStop is closer
     // to the end of the waypoints, the travel direction is reversed.
@@ -1154,7 +1137,7 @@ const App = (() => {
     card.style.animationDelay = `${Math.min(index * 30, 300)}ms`;
 
     const hasImage = cam.imageUrl && cam.status === 'active';
-    const regionBadge = showRegion ? `<span class="thumb-region ${cam.region}">${cam.region}</span>` : '';
+    const regionBadge = showRegion ? `<span class="thumb-region ${_esc(cam.region)}">${_esc(cam.region)}</span>` : '';
 
     if (hasImage) {
       card.className = 'camera-card';
@@ -1162,15 +1145,15 @@ const App = (() => {
       card.innerHTML = `
         <div class="camera-thumb">
           <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
-               data-src="${imgSrc}"
-               alt="${cam.name}"
+               data-src="${_esc(imgSrc)}"
+               alt="${_esc(cam.name)}"
                width="640" height="360"
                loading="lazy">
           <div class="thumb-overlay">
             ${regionBadge}
-            <div class="camera-name">${cam.name}</div>
+            <div class="camera-name">${_esc(cam.name)}</div>
             ${cam.temperature != null ? `<span class="thumb-temp">${Math.round(cam.temperature)}°C</span>` : ''}
-            ${cam.lastUpdated ? `<span class="thumb-updated">${formatTimeSince(cam.lastUpdated, nowMs)}</span>` : ''}
+            ${cam.lastUpdated ? `<span class="thumb-updated" data-updated="${_esc(cam.lastUpdated)}">${formatTimeSince(cam.lastUpdated, nowMs)}</span>` : ''}
           </div>
         </div>
       `;
@@ -1187,8 +1170,8 @@ const App = (() => {
       card.className = 'camera-card camera-card-disabled';
       card.innerHTML = `
         ${regionBadge}
-        <span class="camera-name">${cam.name}</span>
-        <span class="camera-highway-inline">${cam.highway}${cam.direction ? ' · ' + cam.direction : ''}</span>
+        <span class="camera-name">${_esc(cam.name)}</span>
+        <span class="camera-highway-inline">${_esc(cam.highway)}${cam.direction ? ' · ' + cam.direction : ''}</span>
         <span class="camera-status offline"><span class="status-dot"></span>Offline</span>
       `;
     }
@@ -1206,7 +1189,7 @@ const App = (() => {
     card.dataset.clusterIds = cams.map(c => c.id).join(',');
     card.style.animationDelay = `${Math.min(index * 30, 300)}ms`;
 
-    const regionBadge = showRegion ? `<span class="thumb-region ${firstCam.region}">${firstCam.region}</span>` : '';
+    const regionBadge = showRegion ? `<span class="thumb-region ${_esc(firstCam.region)}">${_esc(firstCam.region)}</span>` : '';
 
     // Build slides HTML
     const slidesHtml = cams.map((cam, i) => {
@@ -1218,15 +1201,15 @@ const App = (() => {
       return `
         <div class="cluster-slide" data-cam-id="${cam.id}" data-slide-idx="${i}">
           <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
-               data-src="${imgSrc}"
-               alt="${cam.name}"
+               data-src="${_esc(imgSrc)}"
+               alt="${_esc(cam.name)}"
                width="640" height="360"
                loading="lazy">
           <div class="thumb-overlay">
-            ${i === 0 ? regionBadge : (showRegion ? `<span class="thumb-region ${cam.region}">${cam.region}</span>` : '')}
-            <div class="camera-name">${cam.name}${showDir ? ` <span class="cluster-direction">${dir}</span>` : ''}</div>
+            ${i === 0 ? regionBadge : (showRegion ? `<span class="thumb-region ${_esc(cam.region)}">${_esc(cam.region)}</span>` : '')}
+            <div class="camera-name">${_esc(cam.name)}${showDir ? ` <span class="cluster-direction">${_esc(dir)}</span>` : ''}</div>
             ${cam.temperature != null ? `<span class="thumb-temp">${Math.round(cam.temperature)}°C</span>` : ''}
-            ${cam.lastUpdated ? `<span class="thumb-updated">${formatTimeSince(cam.lastUpdated, nowMs)}</span>` : ''}
+            ${cam.lastUpdated ? `<span class="thumb-updated" data-updated="${_esc(cam.lastUpdated)}">${formatTimeSince(cam.lastUpdated, nowMs)}</span>` : ''}
           </div>
         </div>
       `;
@@ -1260,6 +1243,8 @@ const App = (() => {
     function goToPage(page) {
       if (page < 0 || page >= cams.length) return;
       currentPage = page;
+      card.dataset.page = String(page);
+      loadListImage(track.children[page].querySelector("img"));
       track.style.transform = `translateX(-${page * 100}%)`;
       dots.forEach((d, i) => d.classList.toggle('active', i === page));
       prevBtn.style.display = page === 0 ? 'none' : '';
@@ -1373,6 +1358,14 @@ const App = (() => {
   let _pendingRenderRaf = null;
 
   function renderCameraList(clusters) {
+    const listTop = dom.cameraList.getBoundingClientRect().top;
+    const previousCards = [...dom.cameraList.querySelectorAll('.camera-card')];
+    const oldScroll = dom.cameraList.scrollTop;
+    const anchor = previousCards.find(card => card.getBoundingClientRect().bottom > listTop);
+    const anchorId = anchor?.dataset.id;
+    const anchorOffset = anchor ? anchor.getBoundingClientRect().top - listTop : 0;
+    const reusable = new Map(previousCards.map(card => [card.dataset.renderKey, card]));
+    _mapInitiatedScroll = true;
     removeCameraCards();
     if (_pendingRenderRaf) { cancelAnimationFrame(_pendingRenderRaf); _pendingRenderRaf = null; }
 
@@ -1385,6 +1378,8 @@ const App = (() => {
     }
 
     if (totalCameras === 0) {
+      _mapInitiatedScroll = false;
+      if (_loadingCameras) return;
       const empty = document.createElement('div');
       empty.className = 'empty-state';
       empty.innerHTML = `
@@ -1392,9 +1387,11 @@ const App = (() => {
           <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/>
           <circle cx="12" cy="13" r="4"/>
         </svg>
-        <h3>No cameras found</h3>
-        <p>Try adjusting your route or filters to see cameras along this corridor.</p>
+        <h3>${[..._cameraSources.values()].some(r => r.error) ? "Camera services unavailable" : "No cameras found"}</h3>
+        <p>Saved cameras appear when available. Retry when service improves.</p>
+        <button class="retry-cameras" type="button">Retry cameras</button>
       `;
+      empty.querySelector('button').addEventListener('click', () => loadCameras(true));
       dom.cameraList.appendChild(empty);
       return;
     }
@@ -1408,31 +1405,33 @@ const App = (() => {
     const restBatch = clusters.slice(INITIAL_RENDER_BATCH);
     const nowMs = Date.now();
 
+    const makeCard = (cluster, index) => {
+      const key = JSON.stringify([showRegion, cluster.cameras]);
+      const existing = reusable.get(key);
+      if (existing) return existing;
+      const card = cluster.cameras.length === 1 ? buildCameraCard(cluster.cameras[0], index, showRegion, nowMs)
+        : buildClusterCard(cluster, index, showRegion, nowMs);
+      card.dataset.renderKey = key;
+      return card;
+    };
+    const restoreScroll = () => {
+      const card = anchorId && [...dom.cameraList.querySelectorAll('.camera-card')].find(c => c.dataset.id === anchorId);
+      dom.cameraList.scrollTop = card ? dom.cameraList.scrollTop + card.getBoundingClientRect().top - listTop - anchorOffset : oldScroll;
+      requestAnimationFrame(() => { _mapInitiatedScroll = false; });
+    };
     const fragment = document.createDocumentFragment();
-    firstBatch.forEach((cluster, i) => {
-      if (cluster.cameras.length === 1) {
-        fragment.appendChild(buildCameraCard(cluster.cameras[0], i, showRegion, nowMs));
-      } else {
-        fragment.appendChild(buildClusterCard(cluster, i, showRegion, nowMs));
-      }
-    });
+    firstBatch.forEach((cluster, i) => fragment.appendChild(makeCard(cluster, i)));
     dom.cameraList.appendChild(fragment);
-    dom.cameraList.scrollTop = 0;
+    if (!restBatch.length) restoreScroll();
 
     // Defer remaining cards to next frame so UI is interactive sooner
     if (restBatch.length > 0) {
       _pendingRenderRaf = requestAnimationFrame(() => {
         _pendingRenderRaf = null;
         const restFragment = document.createDocumentFragment();
-        restBatch.forEach((cluster, i) => {
-          const idx = INITIAL_RENDER_BATCH + i;
-          if (cluster.cameras.length === 1) {
-            restFragment.appendChild(buildCameraCard(cluster.cameras[0], idx, showRegion, nowMs));
-          } else {
-            restFragment.appendChild(buildClusterCard(cluster, idx, showRegion, nowMs));
-          }
-        });
+        restBatch.forEach((cluster, i) => restFragment.appendChild(makeCard(cluster, INITIAL_RENDER_BATCH + i)));
         dom.cameraList.appendChild(restFragment);
+        restoreScroll();
 
         // Re-setup observers for the new cards
         setupLazyLoading();
@@ -1447,7 +1446,7 @@ const App = (() => {
     prefetchUpcoming(filteredCameras);
 
     // On wide layout, auto-zoom map to show cameras visible in the list
-    if (isWideLayout() && !_hasZoomedForScroll) {
+    if (isWideLayout() && !_hasZoomedForScroll && !_userHasInteractedWithMap) {
       requestAnimationFrame(() => {
         _hasZoomedForScroll = true;
         const listRect = dom.cameraList.getBoundingClientRect();
@@ -1468,51 +1467,59 @@ const App = (() => {
   // Time-bucketed cache key: same URL reused within each bucket so SW cache hits.
   // On good connections: 5-min buckets. On slow/offline: 30-min buckets.
   function cacheBustUrl(src) {
-    const bucketMs = isSlowConnection() ? 30 * 60 * 1000 : 5 * 60 * 1000;
+    const bucketMs = 5 * 60 * 1000;
     const bucket = Math.floor(Date.now() / bucketMs) * bucketMs;
-    const sep = src.includes('?') ? '&' : '?';
-    return src + sep + '_t=' + bucket;
+    const url = new URL(src, window.location.href);
+    url.searchParams.set('_t', String(bucket));
+    return url.href;
   }
 
+  function loadListImage(img, force = false) {
+    if (!img || (!img.dataset.src && !force)) return;
+    const original = img.dataset.src || img.dataset.originalSrc;
+    if (!original) return;
+    img.dataset.originalSrc = original;
+    img.loading = 'eager';
+    img.onerror = () => { img.onerror = null; img.src = 'img/placeholder.svg'; img.alt += ' — image unavailable'; };
+    const url = new URL(cacheBustUrl(original), window.location.href);
+    if (force) { url.searchParams.set('_fresh', '1'); url.searchParams.set('_t', String(Date.now())); }
+    img.src = url.href;
+    img.removeAttribute('data-src');
+  }
   let _lazyObserver = null;
   function setupLazyLoading() {
     if (_lazyObserver) _lazyObserver.disconnect();
-    const images = dom.cameraList.querySelectorAll('img[data-src]');
+    // Observe cards, not all the horizontally hidden slides. Loading every
+    // direction of a camera cluster can saturate a weak mobile connection.
+    const cards = dom.cameraList.querySelectorAll('.camera-card');
+    const loadCard = card => {
+      const slides = card.querySelectorAll('.cluster-slide');
+      const img = slides.length ? slides[Number(card.dataset.page) || 0].querySelector('img') : card.querySelector('img');
+      loadListImage(img);
+    };
     if ('IntersectionObserver' in window) {
-      const observer = _lazyObserver = new IntersectionObserver((entries) => {
-        for (const entry of entries) {
-          if (entry.isIntersecting) {
-            const img = entry.target;
-            if (!img.dataset.src) { observer.unobserve(img); continue; }
-            img.src = cacheBustUrl(img.dataset.src);
-            img.removeAttribute('data-src');
-            img.onerror = () => { img.style.opacity = '0'; };
-            observer.unobserve(img);
-          }
+      _lazyObserver = new IntersectionObserver(entries => {
+        for (const entry of entries) if (entry.isIntersecting) {
+          loadCard(entry.target);
+          _lazyObserver.unobserve(entry.target);
         }
-      }, { rootMargin: getLazyMargin() });
-
-      images.forEach(img => observer.observe(img));
-    } else {
-      // Fallback: load all
-      images.forEach(img => {
-        img.src = cacheBustUrl(img.dataset.src);
-        img.removeAttribute('data-src');
-      });
-    }
+      }, { root: dom.cameraList, rootMargin: getLazyMargin() });
+      cards.forEach(card => _lazyObserver.observe(card));
+    } else cards.forEach(loadCard);
   }
 
   // Lazy-load rootMargin: load more ahead on fast connections, less on slow
   function getLazyMargin() {
     if (isSlowConnection()) return '50px';   // Conservative on slow connections
-    return '400px';                           // Aggressive prefetch on fast connections
+    return navigator.connection ? '250px' : '100px';                           // Aggressive prefetch on fast connections
   }
 
   // ── Prefetch upcoming camera images into SW cache ────────────
 
   function prefetchUpcoming(cameras) {
     // On slow connections, skip prefetching to save bandwidth
-    if (isSlowConnection()) return;
+    const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+    if (isSlowConnection() || !conn || conn.downlink < 5) return;
 
     // Prefetch thumbnails for the first N cameras that haven't loaded yet
     const PREFETCH_COUNT = 6;
@@ -1607,7 +1614,9 @@ const App = (() => {
       updateTopCamera();
 
       clearTimeout(focusDebounce);
+      const gesture = _mapGestureVersion;
       focusDebounce = setTimeout(() => {
+        if (gesture !== _mapGestureVersion) return;
         updateFocusedCamera();
       }, 150);
     };
@@ -1681,7 +1690,7 @@ const App = (() => {
 
   function onMarkerClick(cam) {
     // Find cluster card — check both data-id and data-cluster-ids
-    let card = dom.cameraList.querySelector(`[data-id="${cam.id}"]`);
+    let card = [...dom.cameraList.querySelectorAll('.camera-card')].find(c => c.dataset.id === cam.id);
     if (!card) {
       // Camera might be a non-primary member of a cluster
       const cards = dom.cameraList.querySelectorAll('.cluster-card');
@@ -1778,9 +1787,11 @@ const App = (() => {
     dom.cameraList.scrollTop = 0;
     dom.cameraList.style.overflowY = '';
     TripMap.invalidateSize();
+    const gesture = _mapGestureVersion;
+    const generation = _routeGeneration;
     // After sheet transition completes, animate map to show the first visible cameras
     setTimeout(() => {
-      if (!sheetRevealed) return;
+      if (!sheetRevealed || gesture !== _mapGestureVersion || generation !== _routeGeneration) return;
       TripMap.invalidateSize();
       requestAnimationFrame(() => {
         // Find the top camera card visible in the list
@@ -1839,7 +1850,13 @@ const App = (() => {
   function collapseSheet() {
     if (!sheetRevealed || isWideLayout()) return;
     _collapseSheetDOM();
-    setTimeout(() => TripMap.fitToRoute(currentWaypoints, { paddingBottom: 140 }), 200);
+    const gesture = _mapGestureVersion;
+    const generation = _routeGeneration;
+    setTimeout(() => {
+      if (!sheetRevealed && gesture === _mapGestureVersion && generation === _routeGeneration) {
+        TripMap.fitToRoute(currentWaypoints, { paddingBottom: 140 });
+      }
+    }, 200);
   }
 
   // ── List scroll interactions (reveal, pull-to-refresh) ───────
@@ -1976,7 +1993,15 @@ const App = (() => {
 
     async function doRefresh() {
       _lastFilteredIds = '';
-      await loadCameras();
+      await loadCameras(true);
+      const bounds = list.getBoundingClientRect();
+      for (const card of list.querySelectorAll('.camera-card')) {
+        const rect = card.getBoundingClientRect();
+        if (rect.bottom > bounds.top && rect.top < bounds.bottom) {
+          const slides = card.querySelectorAll('.cluster-slide');
+          loadListImage(slides.length ? slides[Number(card.dataset.page) || 0].querySelector('img') : card.querySelector('img'), true);
+        }
+      }
     }
 
     // ── Wheel events (trackpad / mouse) ──
@@ -2118,6 +2143,9 @@ const App = (() => {
 
   // ── Modal ────────────────────────────────────────────────────
 
+  let _modalImageTimer = null;
+  let _modalRefreshTimer = null;
+  let _modalGeneration = 0;
   let _modalCluster = null; // cluster object when viewing a clustered camera
   let _modalClusterPage = 0;
   let _modalSourceCardEl = null; // reference to the card element that opened the modal
@@ -2131,7 +2159,7 @@ const App = (() => {
 
   // Find the source card element for a given camera id
   function _findSourceCard(camId) {
-    let card = dom.cameraList.querySelector(`[data-id="${camId}"]`);
+    let card = [...dom.cameraList.querySelectorAll('.camera-card')].find(c => c.dataset.id === camId);
     if (!card) {
       const cards = dom.cameraList.querySelectorAll('.cluster-card');
       for (const c of cards) {
@@ -2146,7 +2174,7 @@ const App = (() => {
   function _getCardThumbImg(card) {
     if (!card) return null;
     // For cluster cards, find the currently visible slide's image
-    const activeSlide = card.querySelector('.cluster-slide');
+    const activeSlide = card.querySelectorAll('.cluster-slide')[Number(card.dataset.page) || 0];
     if (activeSlide) return activeSlide.querySelector('img');
     // For single camera cards
     return card.querySelector('.camera-thumb img');
@@ -2176,6 +2204,7 @@ const App = (() => {
   }
 
   function openModal(cam, cluster, sourceCard) {
+    const generation = ++_modalGeneration;
     currentModalCamera = cam;
     _modalCluster = cluster && cluster.cameras.length > 1 ? cluster : null;
     _modalClusterPage = _modalCluster ? _modalCluster.cameras.indexOf(cam) : 0;
@@ -2187,6 +2216,12 @@ const App = (() => {
 
     // Build modal image content (single image or carousel)
     _buildModalImageContent();
+    clearInterval(_modalRefreshTimer);
+    _modalRefreshTimer = setInterval(() => {
+      if (document.visibilityState !== 'hidden' && navigator.onLine !== false && !isSlowConnection()) {
+        _showModalImage(dom.modal.querySelector('.modal-image-container'), true);
+      }
+    }, 30000);
     dom.modalName.textContent = cam.name;
 
     // ── FLIP animation ──
@@ -2237,13 +2272,14 @@ const App = (() => {
 
         let cleaned = false;
         const cleanup = () => {
-          if (cleaned) return;
+          if (cleaned || generation !== _modalGeneration) { clone.remove(); return; }
           cleaned = true;
           dom.modal.style.transition = 'none';
           dom.modal.style.opacity = '1';
           dom.modal.style.transform = 'translateY(0)';
           void dom.modal.offsetHeight; // paint opacity:1 before removing clone
-          if (_flipClone) { _flipClone.remove(); _flipClone = null; }
+          clone.remove();
+          if (_flipClone === clone) _flipClone = null;
           requestAnimationFrame(() => {
             dom.modal.style.transition = '';
             dom.modal.style.opacity = '';
@@ -2279,7 +2315,7 @@ const App = (() => {
 
       // Build slides
       const slidesHtml = cams.map((c) =>
-        `<div class="cluster-slide"><img src="${cacheBustUrl(c.imageUrl || 'img/placeholder.svg')}" alt="${c.name}"></div>`
+        `<div class="cluster-slide"><img data-src="${_esc(c.imageUrl || 'img/placeholder.svg')}" alt="${_esc(c.name)}"></div>`
       ).join('');
 
       // Dots
@@ -2314,6 +2350,7 @@ const App = (() => {
         nextBtn.style.display = page === cams.length - 1 ? 'none' : '';
         // Update state
         currentModalCamera = cams[page];
+        _showModalImage(container);
         dom.modalName.textContent = cams[page].name;
         _replaceCameraHash(cams[page].id);
         TripMap.highlightMarker(cams[page].id);
@@ -2325,11 +2362,11 @@ const App = (() => {
       dots.forEach(dot => dot.addEventListener('click', () => goToPage(parseInt(dot.dataset.idx))));
 
       // Touch swipe on modal carousel
-      let touchStartX = 0, swiping = false;
-      track.addEventListener('touchstart', (e) => { touchStartX = e.touches[0].clientX; swiping = false; }, { passive: true });
+      let touchStartX = 0, touchStartY = 0, swiping = false;
+      track.addEventListener('touchstart', (e) => { touchStartX = e.touches[0].clientX; touchStartY = e.touches[0].clientY; swiping = false; }, { passive: true });
       track.addEventListener('touchmove', (e) => {
         const dx = e.touches[0].clientX - touchStartX;
-        const dy = e.touches[0].clientY - (e.touches[0]._startY || e.touches[0].clientY);
+        const dy = e.touches[0].clientY - touchStartY;
         if (!swiping && Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > 10) swiping = true;
         if (swiping) e.preventDefault();
       }, { passive: false });
@@ -2386,25 +2423,37 @@ const App = (() => {
       // Single camera — just an image
       const cam = currentModalCamera;
       container.innerHTML = `
-        <img id="modalImage" alt="${cam.name}" src="${cacheBustUrl(cam.imageUrl || 'img/placeholder.svg')}">
+        <img id="modalImage" alt="${_esc(cam.name)}" src="${_esc(cacheBustUrl(cam.imageUrl || 'img/placeholder.svg'))}">
         <div class="modal-loading" id="modalLoading"><div class="spinner"></div></div>
       `;
     }
 
-    // Setup loading state for all images in the container
+    _showModalImage(container);
+  }
+
+  function _showModalImage(container, force = false) {
+    clearTimeout(_modalImageTimer);
     const imgs = container.querySelectorAll('img');
+    const img = imgs[_modalCluster ? _modalClusterPage : 0];
     const loading = container.querySelector('.modal-loading');
-    let pending = imgs.length;
-    if (loading) loading.classList.add('active');
-    imgs.forEach(img => {
-      if (img.complete) {
-        pending--;
-        if (pending <= 0 && loading) loading.classList.remove('active');
-      } else {
-        img.onload = () => { pending--; if (pending <= 0 && loading) loading.classList.remove('active'); };
-        img.onerror = () => { pending--; img.src = 'img/placeholder.svg'; if (pending <= 0 && loading) loading.classList.remove('active'); };
-      }
-    });
+    if (!img) return;
+    const stop = () => { clearTimeout(_modalImageTimer); loading?.classList.remove('active'); };
+    img.onload = stop;
+    img.onerror = () => {
+      stop();
+      img.onerror = null;
+      img.src = 'img/placeholder.svg';
+      img.alt = `${currentModalCamera?.name || 'Camera'} — image unavailable`;
+    };
+    if (img.dataset.src || force) {
+      const url = new URL(cacheBustUrl(img.dataset.src || currentModalCamera.imageUrl), window.location.href);
+      if (force) { url.searchParams.set('_t', String(Date.now())); url.searchParams.set('_fresh', '1'); }
+      loading?.classList.add('active');
+      img.src = url.href;
+      img.removeAttribute('data-src');
+    } else if (!img.complete) loading?.classList.add('active');
+    if (img.complete && img.naturalWidth) stop();
+    else _modalImageTimer = setTimeout(() => img.onerror?.(), 12000);
   }
 
   function closeModal() {
@@ -2416,6 +2465,9 @@ const App = (() => {
   // Visual close with reverse FLIP animation (also used by popstate)
   function _closeModalVisual() {
     if (!dom.modalOverlay.classList.contains('active')) return;
+    const generation = ++_modalGeneration;
+    clearTimeout(_modalImageTimer);
+    clearInterval(_modalRefreshTimer);
 
     const sourceCard = _modalSourceCardEl;
     const thumbImg = _getCardThumbImg(sourceCard);
@@ -2454,7 +2506,7 @@ const App = (() => {
         if (cleaned) return;
         cleaned = true;
         clone.remove();
-        _resetModalState();
+        if (generation === _modalGeneration) _resetModalState();
       };
       clone.addEventListener('transitionend', (e) => {
         if (e.propertyName === 'top' || e.propertyName === 'width') done();
@@ -2539,11 +2591,12 @@ const App = (() => {
   // ── Online/Offline ───────────────────────────────────────────
 
   function updateOnlineStatus() {
-    if (navigator.onLine) {
-      dom.offlineBanner.classList.remove('visible');
-    } else {
-      dom.offlineBanner.classList.add('visible');
-    }
+    const saved = _savedImageAt || [..._cameraSources.values()].some(r => r.stale || r.error);
+    const offline = navigator.onLine === false;
+    dom.offlineBanner.classList.toggle('visible', offline || !!saved);
+    const text = document.getElementById('connectionStatus');
+    if (text) text.textContent = offline ? 'Offline — saved images may be old'
+      : saved ? 'Weak service — showing saved data; images may be old' : '';
   }
 
   // ── Service Worker ───────────────────────────────────────────
@@ -2554,22 +2607,10 @@ const App = (() => {
   function registerServiceWorker() {
     if (!('serviceWorker' in navigator)) return;
 
-    navigator.serviceWorker.register('sw.js').then(reg => {
+    const hadController = !!navigator.serviceWorker.controller;
+    navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(reg => {
       // If a new SW is already waiting (e.g. from a previous page load)
       if (reg.waiting) {
-        // If we already tried SKIP_WAITING but the SW is still waiting
-        // (postMessage can silently fail in Safari/WebKit), retry once
-        // then force-unregister as a last resort
-        if (sessionStorage.getItem('sw-skip-waiting')) {
-          sessionStorage.removeItem('sw-skip-waiting');
-          reg.waiting.postMessage({ type: 'SKIP_WAITING' });
-          setTimeout(() => {
-            if (reg.waiting) {
-              reg.unregister().then(() => window.location.reload());
-            }
-          }, 1000);
-          return;
-        }
         _showUpdateBanner(reg.waiting);
       }
 
@@ -2588,12 +2629,16 @@ const App = (() => {
     });
 
     navigator.serviceWorker.addEventListener('controllerchange', () => {
-      sessionStorage.removeItem('sw-skip-waiting');
+      try { sessionStorage.removeItem('sw-skip-waiting'); } catch {}
       if (_updateFallbackTimer) clearTimeout(_updateFallbackTimer);
-      window.location.reload();
+      if (hadController || _waitingSW) window.location.reload();
     });
 
     navigator.serviceWorker.addEventListener('message', (event) => {
+      if (event.data?.type === 'CACHED_IMAGE') {
+        _savedImageAt = event.data.cachedAt || Date.now();
+        updateOnlineStatus();
+      }
       if (event.data && event.data.type === 'NAVIGATE_INCIDENT') {
         _navigateToIncident(event.data.lat, event.data.lon, event.data.zoom);
       }
@@ -2612,7 +2657,7 @@ const App = (() => {
     }
     // Track that we initiated skip-waiting, so we can detect if it
     // silently failed after the page reloads (common in Safari/WebKit)
-    sessionStorage.setItem('sw-skip-waiting', '1');
+    try { sessionStorage.setItem('sw-skip-waiting', '1'); } catch {}
     // Fallback if controllerchange doesn't fire
     _updateFallbackTimer = setTimeout(() => window.location.reload(), 2000);
   }
@@ -2657,10 +2702,11 @@ const App = (() => {
   }
 
   async function _pollIncidents() {
-    if (!_notificationsEnabled || !fromStop || !toStop) return;
+    if (!_notificationsEnabled || !fromStop || !toStop || document.visibilityState === 'hidden' || navigator.onLine === false) return;
     if (_incidentPolling) return;
     if (Date.now() - _lastPollTime < INCIDENT_POLL_THROTTLE) return;
 
+    const generation = _routeGeneration;
     _incidentPolling = true;
     _lastPollTime = Date.now();
 
@@ -2686,10 +2732,10 @@ const App = (() => {
         }
       }
 
-      if (_incidentRegions.size === 0) return;
+      if (generation !== _routeGeneration || !_incidentRegions?.size) return;
 
       const incidents = await API.fetchIncidents(_incidentRegions);
-      _processIncidents(incidents);
+      if (generation === _routeGeneration) _processIncidents(incidents);
     } catch (e) {
       // Silent fail
     } finally {
@@ -2926,10 +2972,8 @@ const App = (() => {
     setTimeout(remove, 400);
   }
 
-  const _escEl = document.createElement('div');
-  function _esc(str) {
-    _escEl.textContent = str;
-    return _escEl.innerHTML;
+  function _esc(value) {
+    return String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   }
 
   // ── Boot ─────────────────────────────────────────────────────

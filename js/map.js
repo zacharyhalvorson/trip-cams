@@ -13,7 +13,8 @@ const TripMap = (() => {
   let _lastProgrammaticMove = 0;
   let tileLayer = null;
   let isSatellite = false;
-  let trafficLines = []; // layered polylines for traffic coloring
+  let routeGeneration = 0;
+  let viewKey = null;
 
   // CARTO basemaps now require an API key (tiles render an "API KEY REQUIRED"
   // watermark without one). Esri's gray canvas basemaps are keyless; native
@@ -45,11 +46,7 @@ const TripMap = (() => {
       if (!isSatellite) {
         tileLayer.setUrl(e.matches ? TILE_DARK : TILE_LIGHT);
       }
-      // Re-apply traffic coloring with updated theme colors
-      if (trafficLines.length > 0) {
-        const points = trafficLines.flatMap(l => l.getLatLngs());
-        if (points.length > 1) loadTrafficAsync(points);
-      }
+
     });
 
     // Zoom control on the right
@@ -73,6 +70,8 @@ const TripMap = (() => {
       },
     });
     map.addLayer(markerCluster);
+    map.on('moveend', saveView);
+    window.addEventListener('pagehide', saveView);
 
     // Default view: Calgary to Seattle extent
     _markProgrammatic();
@@ -108,37 +107,45 @@ const TripMap = (() => {
   const ROUTE_CACHE_KEY = 'tripcams_route_geo';
   const ROUTE_CACHE_DURATION = 24 * 60 * 60 * 1000; // 24 hours
   const pendingRoutes = new Map();
+  const memoryRoutes = new Map();
 
   function getRouteCache(cacheKey) {
     try {
-      const stored = localStorage.getItem(`${ROUTE_CACHE_KEY}_${cacheKey}`);
-      if (stored) {
-        const parsed = JSON.parse(stored);
-        if (Date.now() - parsed.ts < ROUTE_CACHE_DURATION) {
-          return parsed.data;
-        }
-      }
-    } catch (e) { /* ignore */ }
-    return null;
+      const stored = memoryRoutes.get(cacheKey) || JSON.parse(localStorage.getItem(`${ROUTE_CACHE_KEY}_${cacheKey}`) || 'null');
+      if (!Array.isArray(stored?.data) || stored.data.length < 2 || !stored.data.every(p =>
+        Array.isArray(p) && p.length === 2 && p.every(Number.isFinite))) return null;
+      return stored;
+    } catch { return null; }
   }
 
   function setRouteCache(cacheKey, data) {
+    const entry = { data, ts: Date.now() };
+    memoryRoutes.set(cacheKey, entry);
+    if (memoryRoutes.size > 8) memoryRoutes.delete(memoryRoutes.keys().next().value);
     try {
-      localStorage.setItem(`${ROUTE_CACHE_KEY}_${cacheKey}`, JSON.stringify({ data, ts: Date.now() }));
-    } catch (e) { /* quota exceeded, ignore */ }
+      localStorage.setItem(`${ROUTE_CACHE_KEY}_${cacheKey}`, JSON.stringify(entry));
+      const keys = Object.keys(localStorage).filter(k => k.startsWith(ROUTE_CACHE_KEY + '_'));
+      const ordered = keys.sort((a, b) => {
+        try { return JSON.parse(localStorage.getItem(a)).ts - JSON.parse(localStorage.getItem(b)).ts; } catch { return 0; }
+      });
+      ordered.slice(0, Math.max(0, ordered.length - 8)).forEach(k => localStorage.removeItem(k));
+    } catch { /* memory cache still works when persistent storage is full */ }
   }
 
   async function fetchRoadGeometry(waypoints) {
     // Build a cache key from waypoint coordinates
     const cacheKey = waypoints.map(w => `${w.lat.toFixed(3)},${w.lon.toFixed(3)}`).join('|');
     const cached = getRouteCache(cacheKey);
-    if (cached) return cached;
+    if (cached && (Date.now() - cached.ts < ROUTE_CACHE_DURATION || navigator.onLine === false)) return cached.data;
     if (pendingRoutes.has(cacheKey)) return pendingRoutes.get(cacheKey);
 
     const pending = requestRoadGeometry(waypoints, cacheKey);
     pendingRoutes.set(cacheKey, pending);
     try {
       return await pending;
+    } catch (e) {
+      if (cached) return cached.data;
+      throw e;
     } finally {
       pendingRoutes.delete(cacheKey);
     }
@@ -150,9 +157,12 @@ const TripMap = (() => {
     const url = `https://router.project-osrm.org/route/v1/driving/${coords}?overview=full&geometries=geojson`;
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), 8000);
-    const resp = await fetch(url, { signal: ac.signal }).finally(() => clearTimeout(timer));
-    if (!resp.ok) throw new Error(`OSRM request failed: ${resp.status}`);
-    const data = await resp.json();
+    let data;
+    try {
+      const resp = await fetch(url, { signal: ac.signal });
+      if (!resp.ok) throw new Error(`OSRM request failed: ${resp.status}`);
+      data = await resp.json();
+    } finally { clearTimeout(timer); }
     if (data.code !== 'Ok' || !data.routes?.[0]) throw new Error('No route found');
     // GeoJSON coordinates are [lon, lat], Leaflet needs [lat, lon]
     const latlngs = data.routes[0].geometry.coordinates.map(c => [c[1], c[0]]);
@@ -165,7 +175,7 @@ const TripMap = (() => {
       map.removeLayer(routeLine);
       routeLine = null;
     }
-    clearTrafficLines();
+    const generation = ++routeGeneration;
     if (!waypoints || waypoints.length < 2) return;
 
     // Draw straight-line immediately as dashed placeholder
@@ -175,136 +185,12 @@ const TripMap = (() => {
     // Then fetch and replace with actual road geometry (solid line)
     try {
       const roadPath = await fetchRoadGeometry(waypoints);
+      if (generation !== routeGeneration) return;
       drawRouteLine(roadPath, ROUTE_STYLE_PRECISE);
-      // Layer traffic coloring on top in the background
-      loadTrafficAsync(roadPath);
     } catch (e) {
       // Keep the straight-line fallback already drawn
       console.warn('Could not fetch road geometry, using straight line:', e.message);
     }
-  }
-
-  // ── Traffic coloring ──────────────────────────────────────────
-
-  function getTrafficColors() {
-    const style = getComputedStyle(document.documentElement);
-    return {
-      clear: style.getPropertyValue('--traffic-clear').trim() || '#2DB84B',
-      mild: style.getPropertyValue('--traffic-mild').trim() || '#E5A100',
-      heavy: style.getPropertyValue('--traffic-heavy').trim() || '#DC2626',
-    };
-  }
-
-  // Simulate traffic segments along the route. Each segment gets a
-  // condition: 'clear', 'mild', or 'heavy'. Uses a seeded random based
-  // on the coordinate so the pattern is stable per route but refreshes
-  // each hour.
-  function generateTrafficSegments(latlngs) {
-    const SEGMENT_SIZE = 40; // points per segment
-    const segments = [];
-    const hourSeed = Math.floor(Date.now() / (60 * 60 * 1000));
-
-    for (let i = 0; i < latlngs.length; i += SEGMENT_SIZE) {
-      const slice = latlngs.slice(i, i + SEGMENT_SIZE + 1); // overlap by 1 for continuity
-      if (slice.length < 2) continue;
-
-      // Deterministic "random" per segment based on position + hour
-      const lat = slice[0][0] || slice[0].lat || 0;
-      const lon = slice[0][1] || slice[0].lng || slice[0][1] || 0;
-      const hash = Math.abs(Math.sin(lat * 1000 + lon * 2000 + hourSeed) * 10000);
-      const roll = hash % 100;
-
-      let condition = 'clear';
-      if (roll < 10) condition = 'heavy';       // 10% heavy
-      else if (roll < 25) condition = 'mild';    // 15% mild
-
-      segments.push({ points: slice, condition });
-    }
-    return segments;
-  }
-
-  function clearTrafficLines() {
-    for (const line of trafficLines) {
-      map.removeLayer(line);
-    }
-    trafficLines = [];
-  }
-
-  // Linearly interpolate between two hex colors. t is 0–1.
-  function lerpColor(a, b, t) {
-    const parse = (hex) => [
-      parseInt(hex.slice(1, 3), 16),
-      parseInt(hex.slice(3, 5), 16),
-      parseInt(hex.slice(5, 7), 16),
-    ];
-    const ca = parse(a), cb = parse(b);
-    const r = Math.round(ca[0] + (cb[0] - ca[0]) * t);
-    const g = Math.round(ca[1] + (cb[1] - ca[1]) * t);
-    const bl = Math.round(ca[2] + (cb[2] - ca[2]) * t);
-    return `#${((1 << 24) | (r << 16) | (g << 8) | bl).toString(16).slice(1)}`;
-  }
-
-  function applyTrafficColoring(latlngs) {
-    clearTrafficLines();
-    const colors = getTrafficColors();
-    const segments = generateTrafficSegments(latlngs);
-    const BLEND_STEPS = 4; // number of gradient sub-segments at each boundary
-
-    for (let s = 0; s < segments.length; s++) {
-      const seg = segments[s];
-      const color = colors[seg.condition];
-      const opacity = seg.condition === 'clear' ? 0.7 : 0.85;
-
-      const line = L.polyline(seg.points, {
-        color,
-        weight: 5,
-        opacity,
-        lineCap: 'round',
-        lineJoin: 'round',
-      }).addTo(map);
-      trafficLines.push(line);
-
-      // Add a gradient transition to the next segment if the color changes
-      const next = segments[s + 1];
-      if (next && next.condition !== seg.condition) {
-        const fromColor = colors[seg.condition];
-        const toColor = colors[next.condition];
-        const fromOpacity = opacity;
-        const toOpacity = next.condition === 'clear' ? 0.7 : 0.85;
-        // Use the last few points of this segment + first few of next
-        const tailCount = Math.min(3, seg.points.length);
-        const headCount = Math.min(3, next.points.length);
-        const blendPts = [
-          ...seg.points.slice(-tailCount),
-          ...next.points.slice(0, headCount),
-        ];
-        if (blendPts.length >= 2) {
-          for (let i = 0; i < BLEND_STEPS; i++) {
-            const t = i / BLEND_STEPS;
-            const tNext = (i + 1) / BLEND_STEPS;
-            const startIdx = Math.floor(t * (blendPts.length - 1));
-            const endIdx = Math.min(Math.floor(tNext * (blendPts.length - 1)) + 1, blendPts.length);
-            const slice = blendPts.slice(startIdx, endIdx + 1);
-            if (slice.length < 2) continue;
-            const blendLine = L.polyline(slice, {
-              color: lerpColor(fromColor, toColor, (t + tNext) / 2),
-              weight: 5,
-              opacity: fromOpacity + (toOpacity - fromOpacity) * ((t + tNext) / 2),
-              lineCap: 'round',
-              lineJoin: 'round',
-            }).addTo(map);
-            trafficLines.push(blendLine);
-          }
-        }
-      }
-    }
-  }
-
-  // Load traffic coloring in the background via requestIdleCallback
-  // (or setTimeout fallback) so it doesn't block initial render.
-  function loadTrafficAsync(latlngs) {
-    const schedule = window.requestIdleCallback || ((cb) => setTimeout(cb, 200));
-    schedule(() => applyTrafficColoring(latlngs));
   }
 
   function fitToRoute(waypoints, opts) {
@@ -331,10 +217,12 @@ const TripMap = (() => {
 
   function setMarkers(cameras, onMarkerClick) {
     markerCluster.clearLayers();
+    activeVisibleIds.clear();
     markers.clear();
     activeMarkerId = null;
     hoveredMarkerId = null;
 
+    const layers = [];
     for (const cam of cameras) {
       if (cam.status === 'inactive') continue;
 
@@ -342,27 +230,14 @@ const TripMap = (() => {
         icon: getCameraIcon(),
       });
 
-      // Popup with thumbnail
-      const thumbUrl = cam.thumbnailUrl || cam.imageUrl;
-      const popupHtml = `
-        <div class="popup-content">
-          ${thumbUrl ? `<img src="${thumbUrl}" alt="${cam.name}" loading="lazy" width="200" height="150" onerror="this.style.display='none'">` : ''}
-          <div class="popup-name">${cam.name}</div>
-          <div class="popup-highway">${cam.highway}${cam.direction ? ' · ' + cam.direction : ''}</div>
-        </div>
-      `;
-      marker.bindPopup(popupHtml, {
-        maxWidth: 220,
-        className: 'camera-popup',
-      });
-
       marker.on('click', () => {
         if (onMarkerClick) onMarkerClick(cam);
       });
 
       markers.set(cam.id, marker);
-      markerCluster.addLayer(marker);
+      layers.push(marker);
     }
+    markerCluster.addLayers(layers);
   }
 
   function highlightMarker(camId) {
@@ -557,8 +432,33 @@ const TripMap = (() => {
       tileLayer.options.maxNativeZoom = 16;
       tileLayer.setUrl(isDarkMode() ? TILE_DARK : TILE_LIGHT);
     }
+    saveView();
     return isSatellite;
   }
+
+  function saveView() {
+    if (!viewKey || !map) return;
+    try {
+      const center = map.getCenter();
+      sessionStorage.setItem('tripcams_map_view', JSON.stringify({ key: viewKey,
+        lat: center.lat, lon: center.lng, zoom: map.getZoom(), satellite: isSatellite }));
+    } catch { /* private-mode storage is optional */ }
+  }
+  function setViewKey(key, restore = false) {
+    viewKey = key;
+    if (!restore) return false;
+    try {
+      const value = JSON.parse(sessionStorage.getItem('tripcams_map_view') || 'null');
+      if (value?.key !== key || ![value.lat, value.lon, value.zoom].every(Number.isFinite) ||
+          Math.abs(value.lat) > 90 || Math.abs(value.lon) > 180 || value.zoom < 1 || value.zoom > 18) return false;
+      if (value.satellite && !isSatellite) toggleSatellite();
+      _markProgrammatic();
+      map.setView([value.lat, value.lon], value.zoom, { animate: false });
+      return true;
+    } catch { return false; }
+  }
+
+  function cancelPendingMoves() { clearTimeout(fitDebounceTimer); }
 
   function getMap() {
     return map;
@@ -584,5 +484,8 @@ const TripMap = (() => {
     onViewportChange,
     toggleSatellite,
     getMap,
+    cancelPendingMoves,
+    setViewKey,
+    saveView,
   };
 })();

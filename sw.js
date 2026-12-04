@@ -1,274 +1,196 @@
-/* =============================================================
-   sw.js — Service Worker with tiered caching strategies
-   ============================================================= */
-
-const CACHE_NAME = 'tripcams-v44';
+/* Trip Cams: versioned app shell plus bounded runtime caches. */
+const CACHE_NAME = 'tripcams-v47';
 const STATIC_ASSETS = [
-  './',
-  'index.html',
-  'css/styles.css',
-  'js/app.js',
-  'js/api.js',
-  'js/cameras.js',
-  'js/map.js',
-  'data/route.json',
-  'data/region-bounds.json',
-  'img/placeholder.svg',
-  'manifest.json',
+  './', 'index.html', 'css/styles.css', 'js/app.js', 'js/api.js',
+  'js/cameras.js', 'js/map.js', 'data/route.json', 'data/region-bounds.json',
+  'data/cameras-ab.json', 'data/cameras-bc.json', 'data/cameras-wa.json',
+  'img/placeholder.svg', 'img/icon-192.png', 'img/icon-512.png',
+  'img/apple-touch-icon.png', 'img/favicon.png', 'manifest.json',
+  'vendor/leaflet/leaflet.css', 'vendor/leaflet/leaflet.js',
+  'vendor/leaflet/images/marker-icon.png', 'vendor/leaflet/images/marker-icon-2x.png',
+  'vendor/leaflet/images/marker-shadow.png', 'vendor/leaflet/images/layers.png',
+  'vendor/leaflet/images/layers-2x.png',
+  'vendor/markercluster/MarkerCluster.css', 'vendor/markercluster/MarkerCluster.Default.css',
+  'vendor/markercluster/leaflet.markercluster.js',
 ];
+const API_CACHE = 'tripcams-api-v2';
+const IMAGE_CACHE = 'tripcams-images-v2';
+const TILE_CACHE = 'tripcams-tiles-v2';
+const META_CACHE = 'tripcams-runtime-meta-v1';
+const API_CACHE_DURATION = 5 * 60 * 1000;
+const ROUTING_CACHE_DURATION = 24 * 60 * 60 * 1000;
+const IMAGE_CACHE_DURATION = 2 * 60 * 1000;
+const TILE_CACHE_DURATION = 24 * 60 * 60 * 1000;
+const LIMITS = { [API_CACHE]: 120, [IMAGE_CACHE]: 150, [TILE_CACHE]: 400 };
+const staticUrls = new Set(STATIC_ASSETS.map(p => new URL(p, self.registration.scope).href));
 
-const CDN_ASSETS = [
-  'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css',
-  'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js',
-  'https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.css',
-  'https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.Default.css',
-  'https://unpkg.com/leaflet.markercluster@1.5.3/dist/leaflet.markercluster.js',
-];
-
-const API_CACHE = 'tripcams-api-v1';
-const IMAGE_CACHE = 'tripcams-images-v1';
-const TILE_CACHE = 'tripcams-tiles-v1';
-const API_CACHE_DURATION = 5 * 60 * 1000; // 5 minutes
-const ROUTING_CACHE_DURATION = 24 * 60 * 60 * 1000; // 24 hours (road geometry rarely changes)
-const SW_FETCH_TIMEOUT = 15000; // 15s timeout for SW-level fetches
-const IMAGE_CACHE_DURATION = 30 * 60 * 1000; // 30 minutes (was 2 — too short for road trips)
-const TILE_CACHE_DURATION = 24 * 60 * 60 * 1000; // 24 hours (map tiles rarely change)
-const IMAGE_CACHE_LIMIT = 200;
-const TILE_CACHE_LIMIT = 500;
-
-// Install — precache static assets
-self.addEventListener('install', (event) => {
-  event.waitUntil(
-    caches.open(CACHE_NAME).then(async (cache) => {
-      // Bypass the HTTP cache so a CACHE_NAME bump never precaches stale JS
-      await cache.addAll(STATIC_ASSETS.map(url => new Request(url, { cache: 'reload' })));
-      // CDN assets — best effort, fetch in parallel
-      await Promise.allSettled(CDN_ASSETS.map(url => cache.add(url)));
-    })
-  );
+self.addEventListener('install', event => {
+  event.waitUntil(caches.open(CACHE_NAME).then(cache =>
+    cache.addAll(STATIC_ASSETS.map(url => new Request(new URL(url, self.registration.scope), { cache: 'reload' })))));
+});
+self.addEventListener('message', event => {
+  if (event.data?.type === 'SKIP_WAITING') self.skipWaiting();
+});
+self.addEventListener('activate', event => {
+  event.waitUntil((async () => {
+    const keep = new Set([CACHE_NAME, API_CACHE, IMAGE_CACHE, TILE_CACHE, META_CACHE]);
+    // Only clean our caches; preserve other applications on the same origin.
+    await Promise.all((await caches.keys()).filter(k => k.startsWith('tripcams-') && !keep.has(k)).map(k => caches.delete(k)));
+    await self.clients.claim();
+  })());
+});
+self.addEventListener('fetch', event => {
+  if (event.request.method !== 'GET') return;
+  const background = [];
+  const response = handleRequest(event.request, task => background.push(task), event.clientId);
+  event.respondWith(response);
+  // Keep writes alive after returning a response, including opaque images.
+  event.waitUntil(response.then(() => Promise.allSettled(background)).catch(() => {}));
 });
 
-// Skip waiting when told by the app (not done automatically so the update banner can appear)
-self.addEventListener('message', (event) => {
-  if (event.data && event.data.type === 'SKIP_WAITING') {
-    self.skipWaiting();
-  }
-});
+async function safeMatch(name, key) {
+  try { return await (await caches.open(name)).match(key); } catch { return null; }
+}
+function canonicalKey(request) {
+  const url = new URL(request.url);
+  // Remove only our cache buster, never signed/authentication query parameters.
+  url.searchParams.delete('_t');
+  url.searchParams.delete('_fresh');
+  return url.href;
+}
+async function cachedAt(key) {
+  try { return Number(await (await safeMatch(META_CACHE, key))?.text()) || 0; } catch { return 0; }
+}
 
-// Activate — cleanup old caches
-self.addEventListener('activate', (event) => {
-  event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(
-        keys.filter((k) => k !== CACHE_NAME && k !== API_CACHE && k !== IMAGE_CACHE && k !== TILE_CACHE)
-          .map((k) => caches.delete(k))
-      )
-    )
-  );
-  self.clients.claim();
-});
-
-// Fetch — routing
-self.addEventListener('fetch', (event) => {
-  const url = new URL(event.request.url);
-
-  // Camera images — check before API requests so image hosts (e.g. images.drivebc.ca)
-  // get cache-first treatment instead of network-first
-  if (isCameraImage(url)) {
-    event.respondWith(cacheFirstWithExpiry(event.request, IMAGE_CACHE, IMAGE_CACHE_DURATION));
-    return;
-  }
-
-  // API requests (via CORS proxy or direct to camera APIs)
-  if (isApiRequest(url)) {
-    event.respondWith(networkFirstWithCache(event.request, API_CACHE, API_CACHE_DURATION));
-    return;
-  }
-
-  // Map tiles — cache-first (tiles rarely change, critical for offline)
-  if (isMapTile(url)) {
-    event.respondWith(cacheFirstWithExpiry(event.request, TILE_CACHE, TILE_CACHE_DURATION, TILE_CACHE_LIMIT));
-    return;
-  }
-
-  // OSRM routing API — cache for 24 hours (road geometry doesn't change often)
-  if (isRoutingApi(url)) {
-    event.respondWith(networkFirstWithCache(event.request, API_CACHE, ROUTING_CACHE_DURATION));
-    return;
-  }
-
-  // Static assets — stale-while-revalidate
-  event.respondWith(staleWhileRevalidate(event.request));
-});
-
-// ── Strategy: Network first, cache fallback ────────────────────
-
-async function networkFirstWithCache(request, cacheName, maxAge) {
+// Serialize writes and eviction so concurrent image loads cannot overrun limits.
+const writeQueues = new Map();
+function saveRuntime(name, key, response) {
+  const copy = response.clone();
+  const task = (writeQueues.get(name) || Promise.resolve()).then(async () => {
+    try {
+      const cache = await caches.open(name);
+      const meta = await caches.open(META_CACHE);
+      try {
+        await cache.put(key, copy.clone()); // Cache.put supports opaque responses as-is.
+      } catch (error) {
+        if (error.name !== 'QuotaExceededError') throw error;
+        // Recover from a full cache rather than remaining permanently unable
+        // to save any of the cameras encountered later in the trip.
+        const old = await cache.keys();
+        for (const item of old.slice(0, Math.max(1, Math.ceil(old.length / 2)))) {
+          await cache.delete(item);
+          await meta.delete(item);
+        }
+        await cache.put(key, copy);
+      }
+      await meta.put(key, new Response(String(Date.now())));
+      const keys = await cache.keys();
+      for (const oldest of keys.slice(0, Math.max(0, keys.length - LIMITS[name]))) {
+        await cache.delete(oldest);
+        await meta.delete(oldest);
+      }
+    } catch { /* quota/private-mode failures must never discard a network response */ }
+  });
+  writeQueues.set(name, task);
+  return task;
+}
+function markedCached(response, timestamp) {
+  if (response.type === 'opaque') return response;
+  const headers = new Headers(response.headers);
+  headers.set('x-tripcams-cached', '1');
+  headers.set('x-tripcams-cached-at', String(timestamp));
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+}
+async function network(request, timeoutMs, consume = false) {
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  if (request.signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
+  request.signal?.addEventListener('abort', abort, { once: true });
+  const timer = setTimeout(abort, timeoutMs);
   try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), SW_FETCH_TIMEOUT);
     const response = await fetch(request, { signal: controller.signal });
-    clearTimeout(timeout);
-    if (response.ok) {
-      const cache = await caches.open(cacheName);
-      const headers = new Headers(response.headers);
-      headers.set('sw-cached-at', Date.now().toString());
-      const cloned = new Response(await response.clone().blob(), {
-        status: response.status,
-        statusText: response.statusText,
-        headers,
-      });
-      cache.put(request, cloned);
-    }
-    return response;
-  } catch (e) {
-    console.warn('[sw] network-first fetch failed:', request.url, e && e.message);
-    const cache = await caches.open(cacheName);
-    const cached = await cache.match(request);
-    if (cached) return cached;
-    return new Response(JSON.stringify({ error: 'offline', detail: String(e && e.message || e) }), {
-      status: 503,
-      headers: { 'Content-Type': 'application/json' },
-    });
+    if (!consume || response.type === 'opaque') return response;
+    // JSON deadlines include a stalled body, not just response headers.
+    return new Response(await response.blob(), { status: response.status, statusText: response.statusText, headers: response.headers });
+  } finally {
+    clearTimeout(timer);
+    request.signal?.removeEventListener('abort', abort);
   }
 }
-
-// ── Strategy: Cache first with expiry ──────────────────────────
-
-async function cacheFirstWithExpiry(request, cacheName, maxAge, cacheLimit) {
-  const cache = await caches.open(cacheName);
-  const cached = await cache.match(request);
-
-  if (cached) {
-    const cachedAt = parseInt(cached.headers.get('sw-cached-at') || '0');
-    if (Date.now() - cachedAt < maxAge) {
-      return cached;
+async function handleRequest(request, background, clientId) {
+  const url = new URL(request.url);
+  // A shell release is immutable. Revalidating individual JS files in this
+  // cache can mix incompatible releases while the page is still running.
+  const shell = request.mode === 'navigate' && url.origin === self.location.origin
+    ? new URL('index.html', self.registration.scope).href : url.href;
+  if (staticUrls.has(shell)) {
+    const cached = await safeMatch(CACHE_NAME, shell);
+    if (cached) return cached;
+    try { return await network(request, 6000); } catch { return new Response('Offline', { status: 503 }); }
+  }
+  if (isMapTile(url)) return cachedMedia(request, TILE_CACHE, TILE_CACHE_DURATION, background, clientId);
+  if (request.destination === 'image' || isCameraImage(url)) {
+    return cachedMedia(request, IMAGE_CACHE, IMAGE_CACHE_DURATION, background, clientId);
+  }
+  if (isRoutingApi(url) || isApiRequest(url)) {
+    const key = request.url;
+    const saved = await safeMatch(API_CACHE, key);
+    const at = saved ? await cachedAt(key) : 0;
+    const ttl = isRoutingApi(url) ? ROUTING_CACHE_DURATION : API_CACHE_DURATION;
+    if (saved && (self.navigator.onLine === false || (request.cache !== 'reload' && Date.now() - at < ttl))) return markedCached(saved, at);
+    try {
+      const response = await network(request, 10000, true);
+      if (!response.ok && saved) return markedCached(saved, at);
+      if (response.ok) background(saveRuntime(API_CACHE, key, response));
+      return response;
+    } catch {
+      if (saved) return markedCached(saved, at);
+      return new Response('{"error":"offline"}', { status: 503, headers: { 'Content-Type': 'application/json' } });
     }
   }
-
+  return fetch(request);
+}
+async function cachedMedia(request, name, ttl, background, clientId) {
+  const key = canonicalKey(request);
+  const saved = await safeMatch(name, key);
+  const at = saved ? await cachedAt(key) : 0;
+  if (saved && !new URL(request.url).searchParams.has('_fresh') && request.cache !== 'reload' && Date.now() - at < ttl) return saved;
+  if (saved && self.navigator.onLine === false) {
+    if (name === IMAGE_CACHE) background(reportSavedImage(clientId, at));
+    return saved;
+  }
   try {
-    const response = await fetch(request);
-    if (response.ok) {
-      const headers = new Headers(response.headers);
-      headers.set('sw-cached-at', Date.now().toString());
-      const cloned = new Response(await response.clone().blob(), {
-        status: response.status,
-        statusText: response.statusText,
-        headers,
-      });
-      cache.put(request, cloned);
-      trimCache(cacheName, cacheLimit || IMAGE_CACHE_LIMIT);
+    const response = await network(request, 5000);
+    if (!response.ok && response.type !== 'opaque') {
+      if (saved) {
+        if (name === IMAGE_CACHE) background(reportSavedImage(clientId, at));
+        return saved;
+      }
+      return response;
     }
+    background(saveRuntime(name, key, response));
     return response;
-  } catch (e) {
-    if (cached) return cached;
-    return new Response('', { status: 404 });
+  } catch {
+    if (saved) {
+      if (name === IMAGE_CACHE) background(reportSavedImage(clientId, at));
+      return saved;
+    }
+    return new Response('', { status: 503 });
   }
 }
-
-// ── Strategy: Stale-while-revalidate ───────────────────────────
-
-async function staleWhileRevalidate(request) {
-  const cache = await caches.open(CACHE_NAME);
-  const cached = await cache.match(request);
-
-  const fetchPromise = fetch(request).then((response) => {
-    if (response.ok) {
-      cache.put(request, response.clone());
-    }
-    return response;
-  }).catch(() => null);
-
-  return cached || await fetchPromise || new Response('Offline', { status: 503 });
+async function reportSavedImage(clientId, at) {
+  try { (await self.clients.get(clientId))?.postMessage({ type: 'CACHED_IMAGE', cachedAt: at }); } catch { /* closed tab */ }
 }
-
-// ── Helpers ────────────────────────────────────────────────────
-
-function isApiRequest(url) {
-  const host = url.hostname.toLowerCase();
-  // Local `wrangler dev` instance of the proxy (see tripcams_proxy_override in api.js)
-  const isLocalProxy = (host === 'localhost' || host === '127.0.0.1') && url.origin !== self.location.origin;
-  return isLocalProxy ||
-    host.endsWith('.workers.dev') ||
-    host === 'corsproxy.io' ||
-    host === 'api.allorigins.win' ||
-    host === 'proxy.corsfix.com' ||
-    host === '511.alberta.ca' ||
-    host === 'images.drivebc.ca' ||
-    host.includes('wsdot') ||
-    host === 'photon.komoot.io' ||
-    // IBI 511 platform domains (Canada)
-    host === 'hotline.gov.sk.ca' ||
-    host === 'www.manitoba511.ca' ||
-    host === '511on.ca' ||
-    host === '511.gnb.ca' ||
-    host === '511.novascotia.ca' ||
-    host === '511.gov.pe.ca' ||
-    host === '511nl.ca' ||
-    host === '511yukon.ca' ||
-    // IBI 511 platform domains (US)
-    host === '511ny.org' ||
-    host === '511ga.org' ||
-    host === '511wi.gov' ||
-    host === '511la.org' ||
-    host === 'az511.com' ||
-    host === '511.idaho.gov' ||
-    host === '511.alaska.gov' ||
-    host === 'udottraffic.utah.gov' ||
-    host === 'nvroads.com' ||
-    host === 'ctroads.com' ||
-    // Other US camera APIs
-    host === 'chart.maryland.gov' ||
-    host === 'publicapi.ohgo.com' ||
-    host.includes('cwwp2.dot.ca.gov') ||
-    host.includes('travelfiles.dot.nd.gov') ||
-    host.includes('wyoroad.info') ||
-    host.includes('kygisserver.ky.gov') ||
-    host.includes('firstmaptest.delaware.gov') ||
-    // Quebec
-    host.includes('mapserver.transports.gouv.qc.ca');
-}
-
-function isCameraImage(url) {
-  const path = url.pathname.toLowerCase();
-  const host = url.hostname.toLowerCase();
-  return (
-    (host.includes('511.alberta.ca') && path.includes('cctv')) ||
-    (host.includes('drivebc') && (path.includes('image') || path.includes('webcam'))) ||
-    (host.includes('wsdot') && path.includes('camera')) ||
-    (host.includes('images.wsdot.wa.gov')) ||
-    // IBI 511 camera images (all share /map/Cctv/ pattern)
-    (path.includes('/map/cctv/') || path.includes('/cctv/')) ||
-    // Caltrans camera images
-    (host.includes('cwwp2.dot.ca.gov') && path.includes('cctv')) ||
-    // Maryland camera images
-    (host.includes('chart.maryland.gov') && (path.includes('camera') || path.includes('cctv'))) ||
-    // ArcGIS / other camera images
-    (path.includes('camera') && (path.endsWith('.jpg') || path.endsWith('.png') || path.endsWith('.jpeg')))
-  );
-}
-
+function isRoutingApi(url) { return url.hostname === 'router.project-osrm.org'; }
 function isMapTile(url) {
-  const host = url.hostname.toLowerCase();
-  return host.includes('server.arcgisonline.com') ||
-    host.includes('basemaps.cartocdn.com') ||
-    host.includes('tile.openstreetmap.org') ||
-    host.includes('tiles.stadiamaps.com') ||
-    (host.includes('unpkg.com') && url.pathname.includes('leaflet') && url.pathname.endsWith('.png'));
+  return url.hostname.endsWith('.arcgisonline.com') || url.hostname.endsWith('.tile.openstreetmap.org');
 }
-
-function isRoutingApi(url) {
-  return url.hostname.includes('router.project-osrm.org');
+function isCameraImage(url) {
+  if (url.pathname.startsWith('/api/')) return false;
+  return /\.(jpe?g|png|gif|webp)$/i.test(url.pathname) || /\/cctv\//i.test(url.pathname);
 }
-
-async function trimCache(cacheName, maxItems) {
-  const cache = await caches.open(cacheName);
-  const keys = await cache.keys();
-  if (keys.length > maxItems) {
-    for (let i = 0; i < keys.length - maxItems; i++) {
-      await cache.delete(keys[i]);
-    }
-  }
+function isApiRequest(url) {
+  return url.origin !== self.location.origin && !isMapTile(url);
 }
 
 // ── Push Notifications ──────────────────────────────────────

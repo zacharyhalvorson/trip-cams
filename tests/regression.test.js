@@ -20,6 +20,7 @@ function element(parent = null) {
       add: (...names) => names.forEach(n => classes.add(n)),
       remove: (...names) => names.forEach(n => classes.delete(n)),
       contains: name => classes.has(name),
+      toggle(name, force) { if (force ?? !classes.has(name)) classes.add(name); else classes.delete(name); },
     },
     contains(node) { return node === this || (node?.parent && this.contains(node.parent)); },
     querySelectorAll: () => [],
@@ -37,39 +38,41 @@ function appFixture() {
   };
   const document = Object.assign(element(), {
     readyState: 'loading', visibilityState: 'visible', body: element(),
-    createElement: () => element(), querySelector: get,
+    createElement: () => element(), querySelector: get, getElementById: id => get('#' + id),
   });
-  const moves = [], locations = [];
+  const moves = [], locations = [], fits = [], timers = [];
   const context = vm.createContext({
-    document, console,
+    document, console, AbortController,
     window: { matchMedia: () => ({ matches: false }) },
     navigator: { geolocation: { getCurrentPosition: success => success({ coords: { latitude: 48, longitude: -122 } }) } },
     TripMap: {
-      invalidateSize() {}, showUserLocation: (...args) => locations.push(args),
+      invalidateSize() {}, fitToRoute: (...args) => fits.push(args), showUserLocation: (...args) => locations.push(args),
       panTo: (...args) => moves.push(args),
     },
     API: {}, Cameras: {},
     // Keep animation/debounce timers pending; these tests exercise event routing.
-    setTimeout: () => 1, clearTimeout() {}, requestAnimationFrame() {},
+    setTimeout: fn => { timers.push(fn); return timers.length; }, clearTimeout() {}, requestAnimationFrame() {},
   });
   // Expose closure functions only inside the isolated test VM; production has
   // no test hooks and still boots through its real DOMContentLoaded listener.
   const hooks = `return {
     setup() { cacheDom(); initListScrollExpand(); },
-    resume: refreshLocationOnResume, center: centerMap,
+    resume: refreshLocationOnResume, center: centerMap, decode: decodeStopFromHash,
+    reveal: revealSheet, collapse: collapseSheet, gesture() { _mapGestureVersion++; },
     load: loadCameras,
     configure(api, cameras, onRender) {
       Object.assign(API, api);
       fromStop = { region: 'WA', source: 'geocode' };
       toStop = { region: 'AB', source: 'geocode' };
       currentWaypoints = [{ lat: 48, lon: -122 }, { lat: 52, lon: -114 }];
+      _routeLoad = { controller: new AbortController(), loading: new Set(), loaded: new Set() };
       allCameras = cameras;
       applyFilters = () => onRender(allCameras.map(c => c.id));
     }
   };`;
   vm.runInContext(source('js/app.js').replace('return { init };', hooks) + '\nthis.app = App;', context);
   context.app.setup();
-  return { app: context.app, document, get, moves, locations };
+  return { app: context.app, document, get, moves, locations, fits, timers };
 }
 
 const touch = (target, y, count = 1) => ({ target, touches: Array.from({ length: count }, () => ({ clientY: y })) });
@@ -136,6 +139,7 @@ test('custom-route cache stays visible while partial region results arrive', asy
   let onRegion;
   f.app.configure({
     getCachedImmediate: () => cached,
+    hasRegion: r => !!r,
     getRegionsForRoute: async () => new Set(['WA', 'AB']),
     fetchProgressive: callback => { onRegion = callback; return done.promise; },
   }, [], ids => rendered.push([...ids]));
@@ -149,11 +153,11 @@ test('custom-route cache stays visible while partial region results arrive', asy
   assert.deepEqual(rendered.at(-1).sort(), ['ab-old', 'wa-new']);
 });
 
-function apiFixture(fetch, slow = false) {
+function apiFixture(fetch, slow = false, saved = new Map(), online = true) {
   const context = vm.createContext({
-    console, fetch, AbortController, setTimeout, clearTimeout,
-    navigator: { onLine: true, connection: { saveData: slow } },
-    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    console, URL, URLSearchParams, DOMException, fetch: (url, options) => url.startsWith('./data/') ? Promise.resolve({ ok: false, status: 404 }) : fetch(url, options), AbortController, setTimeout, clearTimeout,
+    navigator: { onLine: online, connection: { saveData: slow } },
+    localStorage: { getItem: key => saved.get(key) || null, setItem: (key, value) => saved.set(key, value), removeItem: key => saved.delete(key) },
     Cameras: {},
   });
   vm.runInContext(source('js/cameras.js') + '\nthis.Cameras = Cameras;', context);
@@ -173,7 +177,7 @@ test('camera requests go to the working proxy without waiting for direct CORS ti
     return response(bcCamera);
   });
   let count = 0;
-  await api.fetchProgressive((region, result) => { count += result.data.length; }, new Set(['BC']));
+  await api.fetchProgressive((region, result) => { count = result.data.length; }, new Set(['BC']));
   assert.equal(count, 1);
   assert.equal(requests.length, 1);
 });
@@ -222,4 +226,130 @@ test('map drawing and corridor filtering share a single in-flight OSRM request',
   gate.resolve({ ok: true, json: async () => ({ code: 'Ok', routes: [{ geometry: { coordinates: [[-122, 48], [-114, 52]] } }] }) });
   const results = await Promise.all([a, b]);
   assert.deepEqual(results[0], results[1]);
+});
+
+test('stale catalogs paint immediately and fresh cameras reach the same subscriber', async () => {
+  const saved = new Map([['tripcams_cache_BC', JSON.stringify({ ts: 0, data: bcCamera })]]);
+  const network = deferred();
+  const api = apiFixture(async () => network.promise, false, saved);
+  const updates = [];
+  const pending = api.fetchProgressive((_r, result) => updates.push(result), new Set(['BC']));
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].stale, true);
+  network.resolve(response([{ ...bcCamera[0], id: 2 }]));
+  await pending;
+  assert.equal(updates.length, 2);
+  assert.equal(updates[1].data[0].id, 'bc-2');
+  assert.equal(updates[1].fromCache, false);
+});
+
+test('an HTTP 200 error document does not block a usable secondary camera endpoint', async () => {
+  const requests = [];
+  const api = apiFixture(async url => {
+    requests.push(url);
+    if (url.includes('Cameras.json')) return response({ error: 'invalid key' });
+    return response([{ CameraID: 4, CameraLocation: { Latitude: 48, Longitude: -122 }, IsActive: true, ImageURL: 'https://example.com/a.jpg' }]);
+  });
+  let data;
+  await api.fetchProgressive((_r, result) => { data = result.data; }, new Set(['WA']));
+  assert.equal(requests.length, 2);
+  assert.equal(data[0].id, 'wa-4');
+});
+
+test('shared regional endpoints fetch once but publish cameras under each requested region', async () => {
+  let requests = 0;
+  const api = apiFixture(async () => { requests++; return response(abCamera); });
+  const regions = new Set();
+  await api.fetchProgressive((region, result) => {
+    if (result.data.length) { regions.add(region); assert.equal(result.data[0].region, region); }
+  }, new Set(['VT', 'NH', 'ME']));
+  assert.equal(requests, 1);
+  assert.deepEqual([...regions].sort(), ['ME', 'NH', 'VT']);
+});
+
+test('aborting a route cancels active fetches and does not start queued regions', async () => {
+  let requests = 0;
+  const api = apiFixture((_url, options) => {
+    requests++;
+    return new Promise((_resolve, reject) => options.signal.addEventListener('abort', () => reject(new DOMException('cancelled', 'AbortError'))));
+  }, true);
+  const controller = new AbortController();
+  const pending = api.fetchProgressive(() => assert.fail('cancelled route published data'), new Set(['SK', 'MB', 'ON', 'NS']), { signal: controller.signal });
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+  controller.abort();
+  await pending;
+  assert.equal(requests, 3);
+});
+
+test('corrupt saved catalogs cannot crash the synchronous startup path', () => {
+  const saved = new Map([['tripcams_cache_BC', '{bad json'], ['tripcams_cache_AB', 'null']]);
+  const api = apiFixture(async () => assert.fail('unexpected network'), false, saved);
+  assert.equal(api.getCachedImmediate(new Set(['AB', 'BC'])), null);
+});
+
+test('a stalled primary source cannot delay trying the secondary proxy endpoint', async () => {
+  const urls = [];
+  const api = apiFixture(async url => {
+    urls.push(url);
+    if (url.includes('Cameras.json')) throw new TypeError('primary unavailable');
+    return response([{ CameraID: 5, CameraLocation: { Latitude: 48, Longitude: -122 }, IsActive: true }]);
+  });
+  await api.fetchProgressive(() => {}, new Set(['WA']));
+  assert.equal(urls.length, 2);
+  assert.match(urls[1], /^https:\/\/trip-cams-cors\./);
+  assert.match(urls[1], /arcgis/);
+});
+
+test('offline startup can recover a catalog from the service worker when localStorage has no copy', async () => {
+  let cameras = [];
+  const api = apiFixture(async () => response(abCamera), false, new Map(), false);
+  await api.fetchProgressive((_region, result) => { cameras = result.data; }, new Set(['SK']));
+  assert.equal(cameras.length, 1);
+});
+
+test('California fetches a newly visited district even when another district has a fresh cache', async () => {
+  const urls = [];
+  const api = apiFixture(async url => {
+    urls.push(url);
+    const id = url.includes('D07') ? 7 : 4;
+    return response({ data: [{ cctv: { index: id, location: { latitude: id === 7 ? 34.05 : 37.77, longitude: id === 7 ? -118.2 : -122.4 }, inService: true } }] });
+  });
+  api.setRouteGeometry([{ lat: 34.7, lon: -118.2 }]);
+  await api.fetchProgressive(() => {}, new Set(['CA']));
+  api.setRouteGeometry([{ lat: 37.77, lon: -122.4 }]);
+  let final;
+  await api.fetchProgressive((_r, result) => { final = result.data; }, new Set(['CA']));
+  assert.equal(urls.length, 2);
+  assert.equal(final[0].id, 'ca-d4-4');
+});
+
+test('a new map gesture cancels the delayed route fit after collapsing the sheet', () => {
+  const f = appFixture();
+  f.app.reveal(); f.app.collapse(); f.app.gesture();
+  f.timers.forEach(fn => fn());
+  assert.equal(f.fits.length, 0);
+});
+
+test('share links tolerate percent signs and commas and reject impossible coordinates', () => {
+  const f = appFixture();
+  assert.equal(f.app.decode('52.2,-113.8,100% Town,AB').name, '100% Town');
+  assert.equal(f.app.decode('52.2,-113.8,Town, District,AB').name, 'Town, District');
+  assert.equal(f.app.decode('Infinity,-113.8,Town,AB'), null);
+  assert.equal(f.app.decode('99,-113.8,Town,AB'), null);
+});
+
+test('one null camera row cannot discard the remaining valid cameras', async () => {
+  const api = apiFixture(async () => response([null, ...bcCamera]));
+  let count = 0;
+  await api.fetchProgressive((_region, result) => { count = result.data.length; }, new Set(['BC']));
+  assert.equal(count, 1);
+});
+
+test('California cameras with the same provider index remain distinct across districts', async () => {
+  const api = apiFixture(async () => response({ data: [{ cctv: { index: 1, location: { latitude: 35, longitude: -120 }, inService: true } }] }));
+  api.setRouteGeometry([{ lat: 34.7, lon: -118.2 }, { lat: 37.77, lon: -122.4 }]);
+  let final;
+  await api.fetchProgressive((_r, result) => { final = result.data; }, new Set(['CA']));
+  assert.deepEqual([...new Set(final.map(c => c.id))].sort(), ['ca-d4-1', 'ca-d7-1']);
 });

@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Web App
 
-Vanilla JS PWA — no framework, no build tools, no tests, no linter. Static files served directly.
+Vanilla JS PWA — no framework, no build tools, Node built-in regression tests, no linter. Static files served directly.
 
 ```bash
 python3 -m http.server 8080        # or use: npx serve
@@ -28,7 +28,7 @@ Four modules loaded via `<script defer>`:
 - **List↔map sync**: Debounced bidirectional scroll/pan sync
 - **URL hash routing**: `#from={id}&to={id}&camera={id}`
 - **Route generation counter**: Cancels stale async camera loads on route change
-- **Service worker**: Tiered caching — stale-while-revalidate for assets, cache-first for images/tiles, network-first for API data. **Bump `CACHE_NAME` in `sw.js` when changing JS files.**
+- **Service worker**: Immutable versioned app shell; bounded runtime caches with opaque-image support, stable image keys, deadlines, and stale fallback on network/HTTP failures. **Bump `CACHE_NAME` in `sw.js` when changing JS files.**
 
 ### CSS
 

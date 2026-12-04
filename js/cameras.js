@@ -5,6 +5,12 @@
 const Cameras = (() => {
   const EARTH_RADIUS_KM = 6371;
 
+  function stableId(...values) {
+    let hash = 2166136261;
+    for (const char of values.join('|')) hash = Math.imul(hash ^ char.charCodeAt(0), 16777619);
+    return (hash >>> 0).toString(36);
+  }
+
   function toRad(deg) {
     return deg * Math.PI / 180;
   }
@@ -63,12 +69,14 @@ const Cameras = (() => {
   }
 
   // Find the closest waypoint index for a camera (for sorting by route order)
-  function routePosition(lat, lon, waypoints) {
+  function routePosition(lat, lon, waypoints, candidates) {
+    const key = `${lat},${lon}`;
+    if (_corridorCache.waypoints === waypoints && _corridorCache.positions.has(key)) return _corridorCache.positions.get(key);
     let minDist = Infinity;
     let bestIdx = 0;
     let bestT = 0;
 
-    for (let i = 0; i < waypoints.length - 1; i++) {
+    for (const i of (candidates || Array.from({ length: waypoints.length - 1 }, (_, i) => i))) {
       const aLat = waypoints[i].lat, aLon = waypoints[i].lon;
       const bLat = waypoints[i + 1].lat, bLon = waypoints[i + 1].lon;
       const midLat = (aLat + bLat) / 2;
@@ -88,7 +96,9 @@ const Cameras = (() => {
         bestT = t;
       }
     }
-    return bestIdx + bestT;
+    const position = bestIdx + bestT;
+    if (_corridorCache.waypoints === waypoints) _corridorCache.positions.set(key, position);
+    return position;
   }
 
   function normalizeAlberta(data) {
@@ -293,7 +303,7 @@ const Cameras = (() => {
         const p = f.properties || {};
         const imgUrl = p.url_image_en || p.url_image_fr || p.url_image || '';
         return {
-          id: `qc-${p.id || p.id_camera || Math.random().toString(36).slice(2, 8)}`,
+          id: `qc-${p.id ?? p.id_camera ?? stableId(coords[0], coords[1], imgUrl)}`,
           name: p.nom || p.description || p.name || 'Unknown',
           highway: p.route || p.roadway || '',
           region: 'QC',
@@ -314,7 +324,7 @@ const Cameras = (() => {
     return data
       .filter(cam => cam.lat && cam.lon)
       .map(cam => ({
-        id: `md-${cam.cameraId || cam.id || Math.random().toString(36).slice(2, 8)}`,
+        id: `md-${cam.cameraId ?? cam.id ?? stableId(cam.lat, cam.lon, cam.imageUrl || cam.url)}`,
         name: cam.description || cam.name || cam.location || 'Unknown',
         highway: cam.roadName || cam.road || '',
         region: 'MD',
@@ -334,14 +344,14 @@ const Cameras = (() => {
     return items
       .filter(cam => cam.latitude && cam.longitude)
       .map(cam => ({
-        id: `oh-${cam.id || Math.random().toString(36).slice(2, 8)}`,
+        id: `oh-${cam.id ?? stableId(cam.latitude, cam.longitude, cam.smallImageUrl || cam.largeImageUrl || cam.imageUrl)}`,
         name: cam.description || cam.location || 'Unknown',
         highway: cam.routeName || cam.route || '',
         region: 'OH',
         lat: parseFloat(cam.latitude),
         lon: parseFloat(cam.longitude),
         imageUrl: cam.smallImageUrl || cam.largeImageUrl || cam.imageUrl || '',
-        status: cam.status === 'active' || cam.isActive !== false ? 'active' : 'inactive',
+        status: cam.isActive === false || ['inactive', 'disabled', 'offline'].includes(String(cam.status).toLowerCase()) ? 'inactive' : 'active',
         direction: cam.direction || '',
         lastUpdated: cam.lastUpdated || null,
         temperature: cam.temperature ?? cam.Temperature ?? null,
@@ -357,7 +367,7 @@ const Cameras = (() => {
         const coords = f.geometry.coordinates;
         const p = f.properties || {};
         return {
-          id: `nd-${p.id || p.ID || Math.random().toString(36).slice(2, 8)}`,
+          id: `nd-${p.id ?? p.ID ?? stableId(coords[0], coords[1], p.imageUrl || p.image_url || p.url)}`,
           name: p.title || p.name || p.description || 'Unknown',
           highway: p.route || p.road || '',
           region: 'ND',
@@ -390,7 +400,7 @@ const Cameras = (() => {
         const lon = g.x || parseFloat(a.longitude || a.Longitude || a.LON || 0);
         const imgUrl = a.CameraImageURL || a.CameraImag || a.imageurl || a.ImageUrl || a.ImageURL || a.image_url || a.URL || a.url || '';
         return {
-          id: `${prefix}-${a.OBJECTID || a.objectid || a.FID || a.id || a.CameraID || Math.random().toString(36).slice(2, 8)}`,
+          id: `${prefix}-${a.OBJECTID ?? a.objectid ?? a.FID ?? a.id ?? a.CameraID ?? stableId(lat, lon, imgUrl)}`,
           name: a.title || a.Title || a.CameraTitle || a.CameraTitl || a.description || a.Description || a.NAME || a.Name || 'Unknown',
           highway: a.route || a.Route || a.road || a.Road || a.RoadName || a.StateRoute || '',
           region,
@@ -433,7 +443,7 @@ const Cameras = (() => {
         const staticImg = imgData.static || {};
         const imgUrl = staticImg.currentImageURL || cctv.imageUrl || '';
         return {
-          id: `ca-${cctv.index || cctv.id || Math.random().toString(36).slice(2, 8)}`,
+          id: `ca-${item._tripcamsDistrict ? `d${item._tripcamsDistrict}-` : ''}${cctv.index ?? cctv.id ?? stableId(loc.latitude, loc.longitude, imgUrl)}`,
           name: loc.locationName || cctv.name || 'Unknown',
           highway: loc.route || '',
           region: 'CA',
@@ -476,85 +486,82 @@ const Cameras = (() => {
     return true;
   }
 
-  // Cache corridor distance results to avoid recomputing for same camera+route
-  let _corridorCache = { waypointKey: '', distances: new Map() };
-
-  function getCorridorCacheKey(waypoints) {
-    // For dense geometry (OSRM), sample a subset of points for the cache key
-    // to avoid serializing thousands of coordinates
-    if (waypoints.length > 50) {
-      const step = Math.floor(waypoints.length / 20);
-      const samples = [];
-      for (let i = 0; i < waypoints.length; i += step) {
-        samples.push(`${waypoints[i].lat.toFixed(3)},${waypoints[i].lon.toFixed(3)}`);
-      }
-      // Always include the last point
-      const last = waypoints[waypoints.length - 1];
-      samples.push(`${last.lat.toFixed(3)},${last.lon.toFixed(3)}`);
-      return `dense:${waypoints.length}:${samples.join('|')}`;
-    }
-    return waypoints.map(w => `${w.lat.toFixed(3)},${w.lon.toFixed(3)}`).join('|');
-  }
-
-  // Downsample a dense polyline to reduce segment count for filtering/sorting.
-  // Keeps every Nth point so that spacing is roughly `targetSpacingKm`.
-  function downsamplePolyline(waypoints, targetSpacingKm) {
+  // Preserve bends rather than skipping every Nth coordinate. In particular,
+  // mountain switchbacks and loops cannot be replaced by a distant chord.
+  const simplifiedRoutes = new WeakMap();
+  function downsamplePolyline(waypoints, targetSpacingKm = 0.5) {
     if (waypoints.length <= 100) return waypoints;
-    const n = waypoints.length;
-    // Straight-line distance × 1.3 to approximate road sinuosity
-    const totalKm = haversine(waypoints[0].lat, waypoints[0].lon,
-      waypoints[n - 1].lat, waypoints[n - 1].lon) * 1.3;
-    const avgSpacing = totalKm / n;
-    const step = Math.max(1, Math.round(targetSpacingKm / avgSpacing));
-    if (step <= 1) return waypoints;
-    const result = [];
-    for (let i = 0; i < n; i += step) result.push(waypoints[i]);
-    if (result[result.length - 1] !== waypoints[n - 1]) result.push(waypoints[n - 1]);
-    return result;
+    const tolerance = Math.min(0.05, targetSpacingKm / 10);
+    const existing = simplifiedRoutes.get(waypoints);
+    if (existing?.tolerance === tolerance) return existing.points;
+    const keep = new Set([0, waypoints.length - 1]);
+    const pending = [[0, waypoints.length - 1]];
+    while (pending.length) {
+      const [start, end] = pending.pop();
+      const a = waypoints[start], b = waypoints[end];
+      let maxDistance = tolerance, furthest = -1;
+      for (let i = start + 1; i < end; i++) {
+        const p = waypoints[i];
+        const distance = pointToSegmentDistance(p.lat, p.lon, a.lat, a.lon, b.lat, b.lon);
+        if (distance > maxDistance) { maxDistance = distance; furthest = i; }
+      }
+      if (furthest !== -1) {
+        keep.add(furthest);
+        pending.push([start, furthest], [furthest, end]);
+      }
+    }
+    const points = [...keep].sort((a, b) => a - b).map(i => waypoints[i]);
+    simplifiedRoutes.set(waypoints, { tolerance, points });
+    return points;
   }
 
-  // Filter cameras to those within the route corridor.
-  // Uses segment projection for precision, then verifies with direct haversine
-  // to sampled route points as a safety net against projection edge cases.
-  function filterByCorridor(cameras, waypoints, bufferKm) {
-    const wpKey = getCorridorCacheKey(waypoints);
-    if (_corridorCache.waypointKey !== wpKey) {
-      _corridorCache = { waypointKey: wpKey, distances: new Map() };
+  let _corridorCache = { waypoints: null, bufferKm: 0, distances: new Map(), positions: new Map() };
+  const GRID = 0.1; // degrees; index segment bounds once per route
+  function corridorIndex(waypoints, bufferKm) {
+    const cells = new Map(), wide = [];
+    for (let i = 0; i < waypoints.length - 1; i++) {
+      const a = waypoints[i], b = waypoints[i + 1];
+      const latPad = bufferKm / 110;
+      const lonPad = latPad / Math.max(0.01, Math.cos(toRad(Math.max(Math.abs(a.lat), Math.abs(b.lat)) + latPad)));
+      const x0 = Math.floor((Math.min(a.lon, b.lon) - lonPad) / GRID);
+      const x1 = Math.floor((Math.max(a.lon, b.lon) + lonPad) / GRID);
+      const y0 = Math.floor((Math.min(a.lat, b.lat) - latPad) / GRID);
+      const y1 = Math.floor((Math.max(a.lat, b.lat) + latPad) / GRID);
+      if ((x1 - x0 + 1) * (y1 - y0 + 1) > 1000) { wide.push(i); continue; }
+      for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) {
+        const key = `${x},${y}`;
+        if (!cells.has(key)) cells.set(key, []);
+        cells.get(key).push(i);
+      }
     }
-    const distCache = _corridorCache.distances;
-
-    // Pre-sample route points for haversine verification
-    const verifySamples = _buildRouteSamples(waypoints, bufferKm);
-
+    return { cells, wide };
+  }
+  function filterByCorridor(cameras, waypoints, bufferKm) {
+    if (waypoints.length < 2) return [];
+    // Reference identity and exact camera coordinates avoid the old sampled
+    // cache key collisions when a route or a camera position changes slightly.
+    if (_corridorCache.waypoints !== waypoints || _corridorCache.bufferKm !== bufferKm) {
+      _corridorCache = { waypoints, bufferKm, distances: new Map(), positions: new Map(), ...corridorIndex(waypoints, bufferKm) };
+    }
+    const cache = _corridorCache;
     return cameras.filter(cam => {
-      if (!isHighwayCamera(cam)) return false;
-      let dist = distCache.get(cam.id);
+      if (!isHighwayCamera(cam) || !Number.isFinite(cam.lat) || !Number.isFinite(cam.lon)) return false;
+      const key = `${cam.id}:${cam.lat},${cam.lon}`;
+      let dist = cache.distances.get(key);
+      const cell = `${Math.floor(cam.lon / GRID)},${Math.floor(cam.lat / GRID)}`;
+      const candidates = [...(cache.cells.get(cell) || []), ...cache.wide];
       if (dist === undefined) {
-        dist = pointToPolylineDistance(cam.lat, cam.lon, waypoints);
-        distCache.set(cam.id, dist);
+        dist = Infinity;
+        for (const i of candidates) {
+          const a = waypoints[i], b = waypoints[i + 1];
+          dist = Math.min(dist, pointToSegmentDistance(cam.lat, cam.lon, a.lat, a.lon, b.lat, b.lon));
+        }
+        cache.distances.set(key, dist);
       }
       if (dist > bufferKm) return false;
-      // Verify: camera must be within maxDist of a sampled route point
-      if (verifySamples) {
-        for (const s of verifySamples.pts) {
-          if (haversine(cam.lat, cam.lon, s.lat, s.lon) <= verifySamples.maxDist) return true;
-        }
-        return false;
-      }
+      routePosition(cam.lat, cam.lon, waypoints, candidates);
       return true;
     });
-  }
-
-  // Build sampled route points for haversine verification.
-  // Only used for dense geometry (> 50 waypoints) where segment projection
-  // edge cases are most likely.
-  function _buildRouteSamples(waypoints, bufferKm) {
-    if (waypoints.length <= 50) return null;
-    const step = Math.max(1, Math.floor(waypoints.length / 200));
-    const pts = [];
-    for (let i = 0; i < waypoints.length; i += step) pts.push(waypoints[i]);
-    pts.push(waypoints[waypoints.length - 1]);
-    return { pts, maxDist: bufferKm * 3 };
   }
 
   // Sort cameras by their position along the route

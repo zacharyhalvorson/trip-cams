@@ -2077,3 +2077,14 @@ button {
     transition-duration: 0.01ms !important;
   }
 }
+
+.retry-cameras {
+  margin-top: 12px;
+  padding: 10px 18px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--green, #2DB84B);
+  color: #fff;
+  font: inherit;
+  cursor: pointer;
+}
