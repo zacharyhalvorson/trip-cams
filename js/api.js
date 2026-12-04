@@ -408,9 +408,6 @@ const API = (() => {
     return { direct: slow ? 20000 : 10000, proxy: slow ? 25000 : 15000 };
   }
 
-  // Track which proxy indices have failed this session to skip them on subsequent calls
-  const _failedProxies = new Set();
-
   async function fetchDirect(url, options = {}) {
     const controller = new AbortController();
     // Worker aggregate routes fan out to several upstream pages; give them the proxy budget
@@ -442,15 +439,6 @@ const API = (() => {
     }
   }
 
-  // True when the proxy itself is unreachable or rejected us. An upstream
-  // error relayed by the proxy (e.g. a 400 from a DOT API) says nothing about
-  // the proxy and must not disable it for every other region this session.
-  function isProxyFailure(err) {
-    if (!err) return false;
-    if (err.name === 'AbortError' || err instanceof TypeError) return true;
-    return [401, 403, 429].includes(err.status);
-  }
-
   async function fetchFallback(region) {
     try {
       const resp = await fetch(`./data/cameras-${region.toLowerCase()}.json`);
@@ -461,21 +449,17 @@ const API = (() => {
     }
   }
 
-  // Try direct, then each proxy in order (skipping proxies that failed this session)
+  // Use the worker first: DOT endpoints often lack CORS, and waiting for a
+  // direct request to time out adds 10–20 seconds before usable data arrives.
+  // A failure for one upstream must not disable the worker for other regions.
   async function fetchWithRetry(url) {
-    try {
-      return await fetchDirect(url);
-    } catch (e) {
-      for (let i = 0; i < CORS_PROXIES.length; i++) {
-        if (_failedProxies.has(i)) continue;
-        try {
-          return await fetchViaProxy(url, CORS_PROXIES[i]);
-        } catch (err) {
-          if (isProxyFailure(err)) _failedProxies.add(i);
-        }
-      }
-      throw e;
+    if (isSelfProxyUrl(url)) return fetchDirect(url);
+    for (const proxyFn of CORS_PROXIES) {
+      try {
+        return await fetchViaProxy(url, proxyFn);
+      } catch (e) { /* try direct if this upstream is unavailable via the worker */ }
     }
+    return fetchDirect(url);
   }
 
   // Background refresh — updates cache silently
@@ -571,32 +555,30 @@ const API = (() => {
     return fetchRegion(region, entry.url, normalizer);
   }
 
-  // Two-phase fetch for multi-URL endpoints: try all URLs direct first (fast),
-  // then proxy only if all direct attempts fail. Avoids the full retry chain
-  // per URL which can take 40s+ each when endpoints are down.
+  // Try worker-backed URLs first, then direct URLs as a fallback.
   // Returns raw data on success, null if all attempts fail.
   async function tryUrlsTwoPhase(urls, region) {
     const label = region || 'multi-url';
     const errors = [];
-    // Phase 1: try all URLs direct (fast, no proxy overhead)
+    // Try each worker-backed endpoint before attempting cross-origin DOT URLs.
     for (const url of urls) {
       try {
-        const data = await fetchDirect(url);
+        const data = isSelfProxyUrl(url) ? await fetchDirect(url)
+          : CORS_PROXIES.length ? await fetchViaProxy(url, CORS_PROXIES[0])
+            : await fetchDirect(url);
         if (data) return data;
       } catch (e) {
-        errors.push(`direct ${url.split('?')[0]}: ${e.message}`);
+        errors.push(`worker ${url.split('?')[0]}: ${e.message}`);
       }
     }
-    // Phase 2+: try each proxy across all URLs
-    for (let i = 0; i < CORS_PROXIES.length; i++) {
-      const proxyFn = CORS_PROXIES[i];
+    if (CORS_PROXIES.length) {
       for (const url of urls) {
-        if (isSelfProxyUrl(url)) continue; // already a worker URL; nothing to proxy
+        if (isSelfProxyUrl(url)) continue;
         try {
-          const data = await fetchViaProxy(url, proxyFn);
+          const data = await fetchDirect(url);
           if (data) return data;
         } catch (e) {
-          errors.push(`proxy${i + 1} ${url.split('?')[0]}: ${e.message}`);
+          errors.push(`direct ${url.split('?')[0]}: ${e.message}`);
         }
       }
     }
@@ -725,19 +707,19 @@ const API = (() => {
       }
     }
 
-    const BATCH_SIZE = isSlowConnection() ? 3 : 8;
-    for (let i = 0; i < uniqueRegions.length; i += BATCH_SIZE) {
-      const batch = uniqueRegions.slice(i, i + BATCH_SIZE);
-      const fetchers = batch.map(key => {
-        const entry = CAMERA_REGISTRY[key];
-        const url = entry.url || (entry.urls && entry.urls[0]) || key;
-        const siblings = urlToRegions.get(url);
-        return fetchRegisteredRegion(key)
+    // Keep the concurrency limit, but start the next region as soon as a slot
+    // opens rather than waiting for the slowest region in an entire batch.
+    const concurrency = isSlowConnection() ? 3 : 8;
+    let next = 0;
+    async function fetchNext() {
+      while (next < uniqueRegions.length) {
+        const key = uniqueRegions[next++];
+        await fetchRegisteredRegion(key)
           .then(r => { onRegion(key, r); return r; })
           .catch(e => { onRegion(key, { data: [], fromCache: true, error: e.message }); });
-      });
-      await Promise.allSettled(fetchers);
+      }
     }
+    await Promise.allSettled(Array.from({ length: Math.min(concurrency, uniqueRegions.length) }, fetchNext));
   }
 
   // Return cached data synchronously for instant display (no network)

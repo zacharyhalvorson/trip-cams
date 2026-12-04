@@ -322,22 +322,14 @@ const App = (() => {
             }
           } catch (e) { /* ignore geocode failure */ }
 
-          snapToCurrentLocation();
+          if (!_userHasInteractedWithMap) snapToCurrentLocation();
         },
         () => {},
         GEO_OPTS
       );
 
-      // Refresh position and snap list when user returns to the app
-      document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState !== 'visible') return;
-        if (Date.now() - _lastGeoUpdateTime < GEO_THROTTLE_MS) return;
-        navigator.geolocation.getCurrentPosition(
-          (pos) => { updateUserLocation(pos); snapToCurrentLocation(); },
-          () => {},
-          GEO_OPTS
-        );
-      });
+      // Refresh the location dot without disturbing the area being inspected.
+      document.addEventListener('visibilitychange', refreshLocationOnResume);
     }
 
     // Online/offline detection
@@ -709,6 +701,7 @@ const App = (() => {
     resetToOverview();
     updateRouteDisplay();
     updateRoute();
+    loadCameras();
     applyFilters();
     updateHash();
     savePrefs();
@@ -764,12 +757,6 @@ const App = (() => {
     _hasZoomedForScroll = false; // Reset so map auto-zooms to visible cameras
     TripMap.drawRoute(currentWaypoints);
     TripMap.fitToRoute(currentWaypoints, { paddingBottom: sheetPeekPadding() });
-
-    // For custom routes, start loading cameras immediately using straight-line
-    // region detection — don't wait for OSRM geometry
-    if (customRoute) {
-      loadCamerasForGeometry(generation);
-    }
 
     // Fetch precise OSRM road geometry for filtering (in parallel with camera loading)
     TripMap.fetchRoadGeometry(currentWaypoints)
@@ -833,11 +820,13 @@ const App = (() => {
       _lastFilteredIds = '';
 
       // Fetch cameras for detected regions
-      const freshCameras = [];
+      let freshCameras = cachedCameras || [];
       const debounce = _debouncedApplyFilters(generation, 150);
       await API.fetchProgressive((region, result) => {
         if (generation !== _routeGeneration) return; // Stale
-        freshCameras.push(...(result.data || []));
+        if (result.data?.length) {
+          freshCameras = freshCameras.filter(cam => cam.region !== region).concat(result.data);
+        }
         allCameras = freshCameras;
         _lastFilteredIds = ''; // Force re-filter with each new batch
         debounce.schedule();
@@ -891,6 +880,16 @@ const App = (() => {
     userLocation = { lat: latitude, lon: longitude, nearestStop: nearest };
     _lastGeoUpdateTime = Date.now();
     return { latitude, longitude };
+  }
+
+  function refreshLocationOnResume() {
+    if (document.visibilityState !== 'visible') return;
+    if (Date.now() - _lastGeoUpdateTime < GEO_THROTTLE_MS) return;
+    navigator.geolocation.getCurrentPosition(
+      (pos) => { updateUserLocation(pos); },
+      () => {},
+      GEO_OPTS
+    );
   }
 
   function snapToCurrentLocation() {
@@ -984,17 +983,15 @@ const App = (() => {
   async function loadCameras() {
     const generation = _routeGeneration; // Capture current generation
 
-    // For custom routes, don't load cameras here — wait for OSRM geometry
-    // which triggers loadCamerasForGeometry() with precise corridor filtering.
-    // With only 2 waypoints (origin + destination), the straight-line buffer
-    // catches too many off-route cameras.
+    // Start custom routes here too, so their cached render isn't immediately
+    // cleared by a second loading path after updateRoute().
     if (_isCustomRoute()) {
       // Show skeleton and peek sheet immediately so user sees activity
       dom.skeletonList.classList.remove('hidden');
       removeCameraCards();
       allCameras = [];
       if (!sheetRevealed && !isWideLayout()) peekSheet();
-      return;
+      return loadCamerasForGeometry(generation);
     }
 
     // Determine which regions the route passes through, origin region first
@@ -1022,14 +1019,15 @@ const App = (() => {
 
     // ── Background refresh: fetch fresh data and update in-place ──
     let anyFromCache = cachedCameras != null;
-    const freshCameras = [];
-    const hadCachedData = cachedCameras && cachedCameras.length > 0;
+    let freshCameras = cachedCameras || [];
 
     const debounce2 = _debouncedApplyFilters(generation, 150);
     await API.fetchProgressive((region, result) => {
       if (generation !== _routeGeneration) return; // Stale — route changed
       if (result.fromCache) anyFromCache = true;
-      freshCameras.push(...(result.data || []));
+      if (result.data?.length) {
+        freshCameras = freshCameras.filter(cam => cam.region !== region).concat(result.data);
+      }
       allCameras = freshCameras;
       debounce2.schedule();
     }, neededRegions.size > 0 ? neededRegions : null);
@@ -1782,6 +1780,7 @@ const App = (() => {
     TripMap.invalidateSize();
     // After sheet transition completes, animate map to show the first visible cameras
     setTimeout(() => {
+      if (!sheetRevealed) return;
       TripMap.invalidateSize();
       requestAnimationFrame(() => {
         // Find the top camera card visible in the list
@@ -1858,15 +1857,22 @@ const App = (() => {
     let isRefreshing = false;
 
     // ── Touch events ──
-    // Document-level listeners for reveal/collapse so they work even when
-    // the sheet is offscreen (Safari responsive mode converts trackpad to touch).
-    // List-level listeners handle pull-to-refresh once revealed.
+    // Only a single-finger gesture starting in the list controls the sheet.
+    // Map pans and pinches must stay with Leaflet for the whole gesture.
 
     let touchOnHandle = false;
+    let touchOnList = false;
+    let singleTouchGesture = false;
 
     document.addEventListener('touchstart', (e) => {
       if (isWideLayout()) return;
+      singleTouchGesture = e.touches.length === 1;
+      touchOnList = list.contains(e.target);
       touchOnHandle = dom.sheetHandle.contains(e.target);
+      if (!singleTouchGesture || !touchOnList || touchOnHandle) {
+        resetPull();
+        return;
+      }
       touchStartY = e.touches[0].clientY;
       touchStartScrollTop = list.scrollTop;
       triggered = false;
@@ -1877,7 +1883,11 @@ const App = (() => {
     }, { passive: true });
 
     document.addEventListener('touchmove', (e) => {
-      if (isWideLayout() || triggered || touchOnHandle) return;
+      if (e.touches.length !== 1) {
+        singleTouchGesture = false;
+        resetPull();
+      }
+      if (isWideLayout() || triggered || touchOnHandle || !touchOnList || !singleTouchGesture) return;
 
       const y = e.touches[0].clientY;
       const delta = y - touchStartY; // positive = finger moving down
@@ -1935,6 +1945,7 @@ const App = (() => {
     }, { passive: true });
 
     document.addEventListener('touchend', () => {
+      singleTouchGesture = false;
       if (!isPulling) return;
       isPulling = false;
 
@@ -1948,6 +1959,11 @@ const App = (() => {
       } else {
         resetPull();
       }
+    }, { passive: true });
+
+    document.addEventListener('touchcancel', () => {
+      singleTouchGesture = false;
+      resetPull();
     }, { passive: true });
 
     function resetPull() {
@@ -1964,9 +1980,7 @@ const App = (() => {
     }
 
     // ── Wheel events (trackpad / mouse) ──
-    // Use capture phase so we see the event before Leaflet's map zoom
-    // handler calls stopPropagation(). This lets us intercept scroll-up
-    // to reveal the sheet even when the cursor is over the map.
+    // Handle wheel gestures over the list, leaving map zoom untouched.
     let wheelAccum = 0;
     let wheelCooldown = false;
     let wheelIdleTimer = null;
@@ -1974,7 +1988,8 @@ const App = (() => {
     const WHEEL_IDLE_MS = 200;
 
     document.addEventListener('wheel', (e) => {
-      if (isWideLayout()) return;
+      // Map zoom (including trackpad pinch) belongs to Leaflet, not the sheet.
+      if (isWideLayout() || e.ctrlKey || !list.contains(e.target)) return;
 
       // Reset idle timer on every event. Safari momentum scrolling fires
       // events long after the physical gesture, so cooldown is only cleared
@@ -2039,6 +2054,7 @@ const App = (() => {
 
     function onStart(e) {
       if (isWideLayout()) return;
+      if (e.touches && e.touches.length !== 1) return;
       dragging = true;
       didDrag = false;
       startY = (e.touches ? e.touches[0] : e).clientY;
@@ -2048,6 +2064,11 @@ const App = (() => {
 
     function onMove(e) {
       if (!dragging) return;
+      if (e.touches && e.touches.length !== 1) {
+        dragging = false;
+        sheet.style.transition = '';
+        return;
+      }
       const y = (e.touches ? e.touches[0] : e).clientY;
       const delta = y - startY; // positive = finger/mouse moving down
 
@@ -2088,6 +2109,10 @@ const App = (() => {
     document.addEventListener('touchmove', onMove, { passive: false });
     document.addEventListener('mousemove', onMove);
     document.addEventListener('touchend', onEnd);
+    document.addEventListener('touchcancel', () => {
+      dragging = false;
+      sheet.style.transition = '';
+    });
     document.addEventListener('mouseup', onEnd);
   }
 

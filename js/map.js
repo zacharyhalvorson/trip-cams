@@ -107,6 +107,7 @@ const TripMap = (() => {
 
   const ROUTE_CACHE_KEY = 'tripcams_route_geo';
   const ROUTE_CACHE_DURATION = 24 * 60 * 60 * 1000; // 24 hours
+  const pendingRoutes = new Map();
 
   function getRouteCache(cacheKey) {
     try {
@@ -132,7 +133,18 @@ const TripMap = (() => {
     const cacheKey = waypoints.map(w => `${w.lat.toFixed(3)},${w.lon.toFixed(3)}`).join('|');
     const cached = getRouteCache(cacheKey);
     if (cached) return cached;
+    if (pendingRoutes.has(cacheKey)) return pendingRoutes.get(cacheKey);
 
+    const pending = requestRoadGeometry(waypoints, cacheKey);
+    pendingRoutes.set(cacheKey, pending);
+    try {
+      return await pending;
+    } finally {
+      pendingRoutes.delete(cacheKey);
+    }
+  }
+
+  async function requestRoadGeometry(waypoints, cacheKey) {
     // OSRM expects coordinates as lon,lat pairs separated by semicolons
     const coords = waypoints.map(w => `${w.lon},${w.lat}`).join(';');
     const url = `https://router.project-osrm.org/route/v1/driving/${coords}?overview=full&geometries=geojson`;

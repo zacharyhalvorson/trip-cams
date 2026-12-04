@@ -36,6 +36,16 @@ npx serve .
 
 Then open [http://localhost:8000](http://localhost:8000).
 
+Run the offline route coverage and interaction regression checks before deploying:
+
+```bash
+node tests/coverage.test.js
+node --test tests/regression.test.js
+```
+
+GitHub Pages deployment runs both checks automatically. When changing JavaScript,
+bump `CACHE_NAME` in `sw.js` so installed copies receive the update.
+
 ## Project Structure
 
 ```
