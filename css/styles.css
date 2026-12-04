@@ -857,6 +857,18 @@ button {
   display: none;
 }
 
+/* Blend the mobile scroll edge into the surface above browser chrome.
+   Extra end padding keeps the last camera and its controls above the fade. */
+@media (max-width: 768px) {
+  .camera-list {
+    --list-edge-fade: 32px;
+    padding-bottom: calc(var(--safe-bottom) + var(--list-edge-fade) + 20px);
+    scroll-padding-bottom: calc(var(--safe-bottom) + var(--list-edge-fade) + 20px);
+    -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - var(--safe-bottom) - var(--list-edge-fade)), transparent calc(100% - var(--safe-bottom)));
+    mask-image: linear-gradient(to bottom, #000 calc(100% - var(--safe-bottom) - var(--list-edge-fade)), transparent calc(100% - var(--safe-bottom)));
+  }
+}
+
 /* Pull-to-refresh */
 .ptr {
   display: flex;
