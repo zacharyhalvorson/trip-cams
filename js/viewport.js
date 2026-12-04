@@ -41,6 +41,9 @@ const TripViewport = (() => {
       document.documentElement.style.setProperty('--display-underlap', extension + 'px');
     }
     sync();
+    // Safari may settle its large viewport after pageshow/SW activation
+    // without changing innerHeight. Observe the probe itself as well.
+    if ('ResizeObserver' in window) new ResizeObserver(sync).observe(probe);
     window.addEventListener('resize', sync, { passive: true });
     window.addEventListener('pageshow', () => { anchorPage(); sync(); });
     standalone.addEventListener('change', sync);

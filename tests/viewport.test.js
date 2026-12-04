@@ -8,6 +8,7 @@ function fixture() {
   const events = new Map(), values = new Map(), scrolls = [];
   let height = 754, portrait = true;
   const standalone = { matches: false, addEventListener: (name, callback) => events.set('mode', callback) };
+  const ProbeObserver = class { constructor(callback) { events.set('probe-resize', callback); } observe() {} };
   const context = vm.createContext({
     navigator: { userAgent: 'iPhone', standalone: false },
     CSS: { supports: () => true },
@@ -17,15 +18,18 @@ function fixture() {
       documentElement: { style: { setProperty: (key, value) => values.set(key, value) } },
     },
     window: {
+      ResizeObserver: ProbeObserver,
       history: { scrollRestoration: 'auto' },
       scrollTo: (...args) => scrolls.push(args),
       screen: { width: 402, height: 874 },
       matchMedia: query => query.includes('standalone') ? standalone : { matches: portrait },
       addEventListener: (name, callback) => events.set(name, callback),
     },
+    ResizeObserver: ProbeObserver,
   });
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../js/viewport.js'), 'utf8') + '\nthis.viewport = TripViewport;', context);
   return { api: context.viewport, context, values, events, standalone, scrolls,
+    viewportHeight(value) { height = value; },
     landscape() { portrait = false; height = 360; } };
 }
 
@@ -60,6 +64,13 @@ test('an already anchored Safari page does not receive a redundant native scroll
   const f = fixture(); f.context.window.scrollY = 0; f.api.init();
   f.events.get('pageshow')();
   assert.deepEqual(f.scrolls, []);
+});
+
+test('a late Safari large-viewport change updates edge fill without a window resize', () => {
+  const f = fixture(); f.viewportHeight(874); f.api.init();
+  assert.equal(f.values.get('--display-underlap'), '0px');
+  f.viewportHeight(754); f.events.get('probe-resize')();
+  assert.equal(f.values.get('--display-underlap'), '120px');
 });
 
 test('rotation handles iOS screen dimensions that remain in portrait order', () => {
