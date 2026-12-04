@@ -76,7 +76,7 @@ test('cancelled weather requests do not start a network operation', async () => 
 
 // Exercise the real timeline controller with deterministic provider boundaries.
 function fixture(overrides={}) {
-  const elements=new Map(),events={},mapEvents={},timers=new Map(),overlays=[],urls=new Set(),emitted=[];
+  const elements=new Map(),events={},mapEvents={},timers=new Map(),overlays=[],urls=new Set(),emitted=[],animationFrames=new Map();
   let timerID=0,urlID=0,now=Date.parse('2026-12-04T17:00Z');
   const element=id=>{
     if(!elements.has(id))elements.set(id,{textContent:'',value:'0',hidden:true,dataset:{},style:{setProperty(){}},attrs:{},listeners:{},classList:{toggle(){}},
@@ -89,6 +89,7 @@ function fixture(overrides={}) {
     asset:async()=>({blob:new Blob(['png']),bounds:[[45,-126],[56,-110]]}),...overrides};
   const ctx=vm.createContext({URL:class extends URL{static createObjectURL(){const u='blob:'+urlID++;urls.add(u);return u;}static revokeObjectURL(u){urls.delete(u);}},
     URLSearchParams,Response,Headers,Blob,AbortController,DOMException,Uint8Array,performance:{now:()=>now},CustomEvent:class{constructor(type,opts){this.type=type;this.detail=opts.detail;}},
+    requestAnimationFrame(fn){const id=++timerID;animationFrames.set(id,fn);return id;},cancelAnimationFrame:id=>animationFrames.delete(id),
     navigator:{onLine:true},Date:class extends Date{static now(){return now;}},
     setTimeout(fn,ms){const id=++timerID;timers.set(id,{fn,ms});return id;},clearTimeout:id=>timers.delete(id),setInterval(){return ++timerID;},clearInterval(){},
     document:{hidden:false,getElementById:element,createElement:()=>element('tick'+timerID++),addEventListener:(n,f)=>events[n]=f},
@@ -98,7 +99,8 @@ function fixture(overrides={}) {
   });
   const map={...areaMap(),createPane:()=>({style:{}}),on(names,fn){for(const n of names.split(' '))mapEvents[n]=fn;}};
   vm.runInContext(fs.readFileSync(require.resolve('../js/weather.js'),'utf8')+'\nthis.weather=TripWeather;',ctx);ctx.weather.init(map,{loader});
-  return {ctx,e:element,events,mapEvents,timers,overlays,urls,emitted,frames,map,
+  return {ctx,e:element,events,mapEvents,timers,overlays,urls,emitted,frames,map,animationFrames,
+    animate(ms){now+=ms;const callbacks=[...animationFrames.values()];animationFrames.clear();callbacks.forEach(fn=>fn(now));},
     click:id=>element(id).listeners.click(),async flush(){for(let i=0;i<30;i++)await new Promise(r=>setImmediate(r));},
     run(ms){const found=[...timers].find(([,v])=>v.ms===ms);assert.ok(found,'timer '+ms);timers.delete(found[0]);found[1].fn();}};
 }
@@ -256,4 +258,34 @@ test('late radar metadata cannot replace a forecast the user has already selecte
   let resolve;const f=fixture({radar:()=>new Promise(r=>resolve=r)});f.click('weatherToggle');await f.flush();
   f.e('weatherTime').value=String(Date.parse('2026-12-04T17:20Z'));f.e('weatherTime').listeners.input();await f.flush();assert.equal(f.emitted.at(-1).forecast,true);
   resolve(f.frames);await f.flush();assert.equal(f.emitted.at(-1).forecast,true);f.click('weatherToggle');
+});
+
+test('scrubbing preserves an exact knob position between available weather frames',async()=>{
+  const f=fixture();f.click('weatherToggle');await f.flush();
+  const selected=Date.parse('2026-12-04T16:37:23.456Z');f.e('weatherTime').value=String(selected);f.e('weatherTime').listeners.input();await f.flush();
+  assert.equal(f.e('weatherTime').step,'any');assert.equal(Number(f.e('weatherTime').value),selected);
+  assert.equal(f.emitted.at(-1).time,Date.parse('2026-12-04T16:40Z'));
+  assert.equal(f.e('weatherPlay').attrs['aria-pressed'],'false');f.click('weatherToggle');
+});
+test('automatic playback moves the knob continuously and touching it cancels that animation',async()=>{
+  const f=fixture();f.click('weatherToggle');await f.flush();
+  f.run(1100);await f.flush(); // wrap to first observation
+  const start=Number(f.e('weatherTime').value);f.run(1100);await f.flush();
+  const end=f.emitted.at(-1).time;assert.ok(end>start);assert.equal(Number(f.e('weatherTime').value),start);
+  f.animate(550);const middle=Number(f.e('weatherTime').value);assert.ok(middle>start&&middle<end);
+  f.e('weatherTime').listeners.pointerdown();assert.equal(f.animationFrames.size,0);f.animate(550);
+  assert.equal(Number(f.e('weatherTime').value),middle);assert.equal(f.e('weatherPlay').attrs['aria-pressed'],'false');f.click('weatherToggle');
+});
+test('late frame loading cannot snap a manually positioned knob back to a source timestamp',async()=>{
+  const waiting=[];const f=fixture({asset:(frame,area)=>new Promise(r=>waiting.push(()=>r({blob:new Blob(['png']),bounds:area.bounds})))});
+  f.click('weatherToggle');await f.flush();const selected=Date.parse('2026-12-04T16:43:17.123Z');
+  f.e('weatherTime').value=String(selected);f.e('weatherTime').listeners.input();waiting.forEach(r=>r());await f.flush();
+  assert.equal(Number(f.e('weatherTime').value),selected);f.click('weatherToggle');assert.equal(f.animationFrames.size,0);
+});
+
+test('metadata arriving during a manual selection cannot shift the slider bounds',async()=>{
+  let resolve;const f=fixture({forecast:()=>new Promise(r=>resolve=r)});f.click('weatherToggle');await f.flush();
+  const bounds=[f.e('weatherTime').min,f.e('weatherTime').max];f.e('weatherTime').value=String(Date.parse('2026-12-04T16:37:23Z'));f.e('weatherTime').listeners.input();await f.flush();
+  f.animate(60000);resolve([{time:Date.parse('2026-12-04T17:30Z'),mode:'hour',key:'future'}]);await f.flush();
+  assert.deepEqual([f.e('weatherTime').min,f.e('weatherTime').max],bounds);f.click('weatherToggle');
 });

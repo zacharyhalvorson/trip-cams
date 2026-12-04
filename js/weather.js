@@ -361,7 +361,7 @@ const TripWeather = (() => {
       asset:async(frame,area,signal,priority)=>frame.mode==='radar'?radarAsset(frame,area,store,signal,false,priority):forecastAsset(frame,area,store,signal,priority),
       coverage:(frame,area,signal)=>radarAsset(frame,area,store,signal,true),
     };
-    let requestedTime=null,enabled=false,playing=false,range=1,radar=[],forecast=[],frames=[],shown=null,area=null;
+    let thumbAnimation=null,requestedTime=null,enabled=false,playing=false,range=1,radar=[],forecast=[],frames=[],shown=null,area=null;
     let session=null,viewController=null,resumePlaying=false,viewVersion=0,selectionVersion=0,pumpVersion=0,timer=null,moveTimer=null,refresh=null,coverage=null;
     let started=0,first=true,forecastPending=false,forecastFailed=false,radarTask=null,forecastTask=null;
     const ready=new Map(),pending=new Map(),layers=[];
@@ -385,11 +385,26 @@ const TripWeather = (() => {
     document.addEventListener('click',event=>{if(!popover.hidden&&!popover.contains(event.target)&&!info.contains(event.target))closeInfo();});
     document.addEventListener('keydown',event=>{if(event.key==='Escape'&&!popover.hidden)closeInfo(true);});
     function updatePlay(){play.textContent=playing?'Ⅱ':'▶';play.setAttribute('aria-label',playing?'Pause weather animation':'Play weather animation');play.setAttribute('aria-pressed',String(playing));}
-    function setPlaying(value){playing=value;updatePlay();clearTimeout(timer);if(value&&active())timer=setTimeout(tick,1100);}
+    function stopThumb(){if(thumbAnimation!==null)cancelAnimationFrame(thumbAnimation);thumbAnimation=null;}
+    function moveThumb(time,animate){
+      stopThumb();
+      const from=Number(slider.value);
+      if(!animate||time<=from){slider.value=String(time);return;}
+      const start=performance.now(),duration=slow()?1800:1100;
+      const step=now=>{
+        const progress=Math.min(1,(now-start)/duration);
+        slider.value=String(from+(time-from)*progress);
+        thumbAnimation=progress<1?requestAnimationFrame(step):null;
+      };
+      thumbAnimation=requestAnimationFrame(step);
+    }
+    function setPlaying(value){stopThumb();playing=value;updatePlay();clearTimeout(timer);if(value&&active())timer=setTimeout(tick,1100);}
     function updateFrames(){
       const now=Date.now();frames=timeline(radar,forecast,range,now);
-      const start=frames.filter(f=>f.mode==='radar')[0]?.time||now-60*MINUTE,end=now+range*60*MINUTE;
-      slider.min=String(start);slider.max=String(end);slider.step='60000';slider.disabled=!frames.length;play.disabled=!frames.length;
+      let start=frames.filter(f=>f.mode==='radar')[0]?.time||now-60*MINUTE,end=now+range*60*MINUTE;
+      // A metadata refresh must not shift the track under a paused selection.
+      if(requestedTime!==null&&Number(slider.max)>Number(slider.min)){start=Number(slider.min);end=Number(slider.max);}
+      slider.min=String(start);slider.max=String(end);slider.step='any';slider.disabled=!frames.length;play.disabled=!frames.length;
       const nowPosition=(now-start)/(end-start)*100;panel.style.setProperty('--weather-now',nowPosition+'%');
       ticks.replaceChildren();
       const values=range===1?[start,now,end]:[start,now,now+(end-now)/2,end];
@@ -405,7 +420,7 @@ const TripWeather = (() => {
     }
     async function display(frame,version=++selectionVersion){
       if(!frame||!active())return;
-      const v=viewVersion,signal=viewController.signal;
+      const v=viewVersion,signal=viewController.signal,previous=shown;
       if(!ready.has(key(frame)))status.textContent=shown?'Loading selected frame…': 'Loading precipitation…';
       try {
         const image=await asset(frame,'auto');if(!active()||v!==viewVersion||version!==selectionVersion)return;
@@ -429,7 +444,8 @@ const TripWeather = (() => {
         panel.title=frame.reference?`ECCC forecast · Model run ${new Date(frame.reference).toLocaleString()}`:'RainViewer observed radar';
         const age=Math.max(0,Math.round((Date.now()-frame.time)/MINUTE));
         status.textContent=`${label(frame.time)}${frame.mode==='radar'?` · ${age}m ago`:''}${forecastPending?' · Forecast loading':forecastFailed?' · Forecast unavailable':''}`;
-        slider.value=String(frame.time);slider.setAttribute('aria-valuetext',`${frame.mode==='radar'?'Observed':'Forecast'} ${label(frame.time)}`);
+        if(requestedTime===null)moveThumb(frame.time,playing&&!!previous);
+        slider.setAttribute('aria-valuetext',`${requestedTime===null?'':`Selected ${label(requestedTime)} · `}${frame.mode==='radar'?'Observed':'Forecast'} ${label(frame.time)}`);
         panel.dataset.phase=frame.mode==='radar'?'observed':'forecast';
         if(first){first=false;panel.dataset.firstFrameMs=String(Math.round(performance.now()-started));}
         emit(frame);
@@ -490,7 +506,7 @@ const TripWeather = (() => {
     }
     function armRefresh(){clearInterval(refresh);refresh=setInterval(()=>{if(active()){radarTask=forecastTask=null;loadRadar();loadForecast();}},5*MINUTE);}
     function disable(){
-      requestedTime=null;session?.abort();viewController?.abort();pumpVersion++;viewVersion++;selectionVersion++;clearTimeout(timer);clearTimeout(moveTimer);clearInterval(refresh);
+      stopThumb();requestedTime=null;session?.abort();viewController?.abort();pumpVersion++;viewVersion++;selectionVersion++;clearTimeout(timer);clearTimeout(moveTimer);clearInterval(refresh);
       ready.clear();pending.clear();shown=null;radarTask=forecastTask=null;
       while(layers.length){const item=layers.pop();item.layer.remove();URL.revokeObjectURL(item.url);}
       coverage?.layer.remove();if(coverage)URL.revokeObjectURL(coverage.url);coverage=null;area=null;
@@ -508,6 +524,7 @@ const TripWeather = (() => {
       requestedTime=null;forecast=[];forecastTask=null;updateFrames();setPlaying(true);if(radar.length)display(radar.at(-1));loadForecast();pump();
     }));
     play.addEventListener('click',()=>{requestedTime=null;setPlaying(!playing);});
+    slider.addEventListener('pointerdown',()=>{setPlaying(false);selectionVersion++;requestedTime=Number(slider.value);});
     slider.addEventListener('input',()=>{setPlaying(false);requestedTime=Number(slider.value);if(requestedTime>Date.now()&&forecastPending&&!forecast.length){status.textContent='Loading forecast · Keeping last image';return;}const frame=nearestFrame(frames,requestedTime);if(frame)display(frame);});
     el('weatherNow').addEventListener('click',()=>{requestedTime=null;setPlaying(false);if(radar.length)display(radar.at(-1));else{radarTask=null;loadRadar();}if(forecastFailed){forecastTask=null;loadForecast();}});
     map.on('moveend resize',()=>{if(!active())return;clearTimeout(moveTimer);moveTimer=setTimeout(startView,180);closeInfo();});
