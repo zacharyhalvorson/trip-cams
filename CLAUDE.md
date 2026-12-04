@@ -14,12 +14,13 @@ Dev server configured in `.claude/launch.json`. Deployed to GitHub Pages via `.g
 
 ### Architecture
 
-Four modules loaded via `<script defer>`:
+Five modules loaded via `<script defer>`:
 
 1. **cameras.js** — Data normalization (40+ US/Canadian DOT APIs), corridor filtering (1km buffer with OSRM geometry), route-position sorting, clustering
 2. **api.js** — Stale-while-revalidate fetching with direct→CORS-proxy fallback chain. Falls back to bundled JSON (`data/cameras-*.json`). Progressive parallel loading per region. Incident/event API fetching.
 3. **map.js** — Leaflet wrapper. Marker clustering, route polyline (OSRM geometry), traffic coloring, geolocation.
-4. **app.js** — UI orchestration. Route selection, camera list with clustering/pagination, FLIP modal animation, pull-to-refresh, list↔map scroll sync, URL hash routing, generation-based stale load cancellation, incident notifications.
+4. **weather.js** — Optional ECCC GeoMet viewport overlays, radar timeline, coverage mask, bounded dedicated cache, visibility/request cancellation. GeoMet requires whole-second ISO timestamps and one layer per GetMap request.
+5. **app.js** — UI orchestration. Route selection, camera list with clustering/pagination, FLIP modal animation, pull-to-refresh, list↔map scroll sync, URL hash routing, generation-based stale load cancellation, incident notifications.
 
 ### Key Patterns
 

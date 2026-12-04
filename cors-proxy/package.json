@@ -1,0 +1,11 @@
+{
+  "name": "trip-cams-cors",
+  "private": true,
+  "scripts": {
+    "deploy": "wrangler deploy --keep-vars",
+    "check": "wrangler deploy --dry-run"
+  },
+  "devDependencies": {
+    "wrangler": "4.171.0"
+  }
+}

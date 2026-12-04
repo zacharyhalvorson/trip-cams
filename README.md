@@ -12,6 +12,7 @@ Trip Cams is a progressive web app that shows real-time highway camera feeds alo
 - **35 camera regions** — live feeds from 11 Canadian provinces/territories and 24 US states, with cameras detected automatically based on your route
 - **Smart corridor filtering** — 1 km buffer along OSRM road geometry for precise camera matching; falls back to 25 km for predefined routes or 5 km for straight-line segments
 - **Interactive map** with clustered markers, satellite view toggle, and route polyline
+- **Weather radar** — optional current/past precipitation overlay, playback, estimated rain/mix/snow/freezing rain, and a dynamic no-coverage mask
 - **Synced map + list** — scroll the camera list and the map follows, or pan the map and the list scrolls to the nearest camera
 - **Progressive loading** — camera regions fetch in parallel and render as they arrive
 - **Works offline** — service worker caches cameras, images, and map tiles so the app stays usable on spotty highway connections
@@ -58,7 +59,8 @@ trip-cams/
 │   ├── app.js            # Core UI, state management, rendering
 │   ├── api.js            # Camera API fetching + CORS proxy fallback
 │   ├── cameras.js        # Data normalization, corridor filtering, sorting
-│   └── map.js            # Leaflet map, markers, route polyline
+│   ├── map.js            # Leaflet map, markers, route polyline
+│   └── weather.js        # ECCC radar, viewport images, playback, bounded offline cache
 ├── data/
 │   ├── route.json        # Predefined route definitions + city stops
 │   ├── region-bounds.json# Geographic bounds for all supported regions
@@ -97,6 +99,14 @@ can be cancelled on route changes, and publish refreshed catalogs to the current
 The Cloudflare worker in `cors-proxy/` is deployed separately from GitHub Pages. Its
 reviewed timeout, pagination validation, and request coalescing changes require a worker
 deployment as well as the website deployment.
+
+Weather is off by default and uses [ECCC / MSC GeoMet](https://eccc-msc.github.io/open-data/msc-data/obs_radar/readme_radar_geomet_en/).
+Turning it on loads only the visible map and selected time, with past radar available
+at six-minute intervals. Precipitation types are estimates, not measurements of road ice.
+Hatching marks missing radar coverage. The timestamp always describes the image actually
+displayed; failed updates keep the previous image. Viewed frames have their own bounded
+cache and work offline where saved, without displacing camera images. Playback stops
+when hidden or when moving the map. No bulk radar downloads are performed.
 
 ## Camera Data Sources
 
@@ -149,6 +159,15 @@ Open `ios/TripCams/TripCams.xcodeproj` in Xcode to build and run.
 ## Deployment
 
 Pushes to `main` trigger an automatic GitHub Pages deployment via the workflow in `.github/workflows/deploy.yml`. The site is served at `tripcams.pizza` via a custom domain configured in the `CNAME` file.
+
+The camera/weather proxy deploys independently with its pinned Wrangler version:
+
+```bash
+cd cors-proxy
+npm ci
+npm run check
+npm run deploy
+```
 
 ## License
 

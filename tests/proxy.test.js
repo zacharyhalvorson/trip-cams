@@ -56,3 +56,15 @@ test('preflight respects the same origin restrictions as actual requests', async
   const response = await f.worker.fetch(new Request('https://worker.test/', { method: 'OPTIONS', headers: { Origin: 'https://untrusted.test' } }));
   assert.equal(response.status, 403);
 });
+
+test('weather relay permits only bounded known WMS viewport requests and caches successful responses', async () => {
+  const Weather = require('../js/weather.js');let calls=0;
+  const f=fixture(async (_url, options)=>{calls++;assert.equal(options.cf.cacheTtlByStatus['200-299'],360);return new Response('png',{headers:{'content-type':'image/png','Retry-After':'60'}});});
+  const map={getBounds:()=>({getWest:()=>-126,getEast:()=>-110,getSouth:()=>45,getNorth:()=>56}),getSize:()=>({x:800,y:600})};
+  const url=Weather.imageURL({time:Date.parse('2026-12-04T16:54Z')},Weather.viewport(map));
+  const request = target=>new Request('https://worker.test/?url='+encodeURIComponent(target),{headers:{Origin:'https://tripcams.pizza'}});
+  const good=await f.worker.fetch(request(url));assert.equal(good.status,200);assert.equal(good.headers.get('Access-Control-Expose-Headers'),'Retry-After');
+  const bads=[url.replace('width=800','width=9000'),url.replace('GetMap','GetFeatureInfo'),url.replace('Radar_1km_SfcPrecipType','OtherLayer'),url+'&width=800',url.replace('https:','http:')];
+  for(const bad of bads)assert.equal((await f.worker.fetch(request(bad))).status,400,bad);
+  assert.equal(calls,1);
+});

@@ -211,6 +211,7 @@ const App = (() => {
     bindEvents();
     registerServiceWorker();
     TripMap.init();
+    TripWeather.init(TripMap.getMap());
 
     // Sync CSS --header-height with actual header size
     const hh = document.querySelector('.header').offsetHeight;

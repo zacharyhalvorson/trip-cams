@@ -160,3 +160,14 @@ test('a full image cache evicts old entries and retries saving the newly visited
   assert.ok(await cache.match('https://cams.test/next.jpg'));
   assert.equal((await cache.keys()).length, 6);
 });
+
+test('weather timestamps use their own cache instead of displacing camera data',async()=>{
+  let calls=0;const f=fixture(async()=>{calls++;return new Response('weather');});
+  const target='https://geo.weather.gc.ca/geomet?service=WMS&request=GetMap&TIME=2026-12-04T16:00:00Z';
+  for(const url of [target,'https://trip-cams-cors.road-trip-cameras-app.workers.dev/?url='+encodeURIComponent(target)]){
+    await f.get(url);await f.get(url);
+  }
+  assert.equal(calls,4);assert.equal(f.stores.size,0);
+  await f.caches.open('tripcams-weather-v1');const jobs=[];f.events.activate[0]({waitUntil:p=>jobs.push(p)});await Promise.all(jobs);
+  assert.ok((await f.caches.keys()).includes('tripcams-weather-v1'));
+});

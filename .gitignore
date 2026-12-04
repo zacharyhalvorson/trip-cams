@@ -3,6 +3,7 @@
 
 # Cloudflare Wrangler
 .wrangler/
+node_modules/
 
 # Xcode
 *.xcuserstate

@@ -59,6 +59,7 @@ const ALLOWED_HOSTS = new Set([
   'enterprise.firstmaptest.delaware.gov',
   // Geocoding
   'photon.komoot.io',
+  'geo.weather.gc.ca',
 ]);
 
 // Origins allowed to use this proxy
@@ -185,6 +186,28 @@ function reencode(target) {
   return `${t.origin}${t.pathname}?${params.toString()}`;
 }
 
+// GeoMet accepts one layer per request. Constrain the public weather relay to
+// the small metadata/viewport requests the app actually displays.
+const WEATHER_LAYERS = new Map([
+  ['Radar_1km_SfcPrecipType', 'SfcPrecipType_Dis'],
+  ['Radar-Coverage_SfcPrecipType-Inverted', 'Radar-Coverage_Inv-HatchFill'],
+]);
+function validWeatherTarget(target) {
+  if (target.protocol !== 'https:' || target.pathname !== '/geomet' || target.username || target.password || target.port) return false;
+  const p = target.searchParams;
+  const allowed = new Set(['service', 'version', 'request', 'layer', 'layers', 'styles', 'crs', 'format', 'transparent', 'width', 'height', 'bbox', 'TIME', 'DIM_REFERENCE_TIME']);
+  if ([...p.keys()].some(k => !allowed.has(k) || p.getAll(k).length !== 1)) return false;
+  if (p.get('service') !== 'WMS' || p.get('version') !== '1.3.0') return false;
+  if (p.get('request') === 'GetCapabilities') return p.size === 4 && WEATHER_LAYERS.has(p.get('layer'));
+  if (p.get('request') !== 'GetMap' || p.has('layer') || !WEATHER_LAYERS.has(p.get('layers'))) return false;
+  if (p.get('styles') !== WEATHER_LAYERS.get(p.get('layers')) || p.get('crs') !== 'EPSG:3857' || p.get('format') !== 'image/png' || p.get('transparent') !== 'true') return false;
+  if (![p.get('width'), p.get('height')].every(n => /^\d{1,4}$/.test(n || '') && Number(n) > 0 && Number(n) <= 1024)) return false;
+  const bbox = (p.get('bbox') || '').split(',').map(Number);
+  if (bbox.length !== 4 || !bbox.every(n => Number.isFinite(n) && Math.abs(n) <= 20037509) || bbox[0] >= bbox[2] || bbox[1] >= bbox[3]) return false;
+  const validTime = value => /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/.test(value || '') && Number.isFinite(Date.parse(value));
+  return validTime(p.get('TIME')) && (!p.has('DIM_REFERENCE_TIME') || validTime(p.get('DIM_REFERENCE_TIME')));
+}
+
 async function proxy(request, url, origin) {
   const targetUrl = resolveTarget(url);
   if (!targetUrl) {
@@ -205,6 +228,8 @@ async function proxy(request, url, origin) {
   if (!ALLOWED_HOSTS.has(parsedTarget.hostname)) {
     return jsonResponse({ error: `Host not allowed: ${parsedTarget.hostname}` }, 403, origin);
   }
+  const weather = parsedTarget.hostname === 'geo.weather.gc.ca';
+  if (weather && !validWeatherTarget(parsedTarget)) return jsonResponse({ error: 'Invalid weather request' }, 400, origin);
 
   try {
     const controller = new AbortController();
@@ -216,6 +241,7 @@ async function proxy(request, url, origin) {
         headers: UPSTREAM_HEADERS,
         redirect: 'follow',
         signal: controller.signal,
+        ...(weather ? { cf: { cacheEverything: true, cacheTtlByStatus: { '200-299': 360, '400-599': 0 } } } : {}),
       });
       body = request.method === 'HEAD' ? null : await proxyResponse.arrayBuffer();
     } finally { clearTimeout(timer); }
@@ -227,6 +253,7 @@ async function proxy(request, url, origin) {
     if (!headers.has('Content-Type')) {
       headers.set('Content-Type', 'application/json');
     }
+    if (weather) headers.set('Access-Control-Expose-Headers', 'Retry-After');
 
     return new Response(body, {
       status: proxyResponse.status,
