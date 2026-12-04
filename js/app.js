@@ -215,11 +215,11 @@ const App = (() => {
     TripWeather.init(TripMap.getMap());
 
     // Sync CSS --header-height with actual header size
-    const hh = document.querySelector('.header').offsetHeight;
-    document.documentElement.style.setProperty('--header-height', hh + 'px');
+    const header = document.querySelector('.header');
 
     // On wide layouts, the expanded view is always active
     function syncLayout() {
+      document.documentElement.style.setProperty('--header-height', header.offsetHeight + 'px');
       if (isWideLayout()) {
         dom.mapContainer.style.height = '';
         document.body.classList.add('sheet-expanded');
@@ -230,7 +230,7 @@ const App = (() => {
         document.body.classList.toggle('sheet-expanded', sheetRevealed);
         dom.sheet.classList.toggle('revealed', sheetRevealed);
         dom.sheet.classList.toggle('peeking', !sheetRevealed);
-        dom.mapContainer.style.height = sheetRevealed ? '20vh' : '';
+        dom.mapContainer.style.height = sheetRevealed ? 'var(--expanded-map-height)' : '';
         dom.cameraList.style.overflowY = sheetRevealed ? '' : 'hidden';
       }
     }
@@ -1784,7 +1784,7 @@ const App = (() => {
     if (sheetRevealed || isWideLayout()) return;
     sheetRevealed = true;
     sheetRevealedAt = Date.now();
-    dom.mapContainer.style.height = '20vh';
+    dom.mapContainer.style.height = 'var(--expanded-map-height)';
     dom.sheet.classList.remove('peeking');
     dom.sheet.classList.add('revealed');
     document.body.classList.add('sheet-expanded');

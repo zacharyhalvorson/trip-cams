@@ -41,6 +41,8 @@
   /* Spacing */
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --browser-overlap: 0px;
+  --expanded-map-height: 20vh;
   --header-height: calc(80px + var(--safe-top));
 
   /* Animation */
@@ -50,6 +52,13 @@
   --duration: 0.35s;
   --duration-fast: 0.2s;
   --duration-slow: 0.5s;
+}
+
+@supports (height: 100dvh) {
+  :root { --expanded-map-height:20dvh; }
+}
+@supports (height: 100lvh) and (height: 100dvh) {
+  :root { --browser-overlap:max(0px, calc(100lvh - 100dvh)); }
 }
 
 /* Dark mode */
@@ -806,7 +815,7 @@ button {
 }
 
 .sheet.revealed {
-  top: calc(var(--header-height) + 20vh);
+  top: calc(var(--header-height) + var(--expanded-map-height));
 }
 
 .map-container.collapsed ~ .sheet {
@@ -857,15 +866,15 @@ button {
   display: none;
 }
 
-/* Blend the mobile scroll edge into the surface above browser chrome.
-   Extra end padding keeps the last camera and its controls above the fade. */
+/* Let mobile content paint to the display edge, including behind translucent
+   browser controls. Keep end-of-list controls reachable when those bars show. */
 @media (max-width: 768px) {
+  body { height:100vh;height:100lvh; }
+  .map-container { position:absolute;bottom:0; }
+  .sheet { position:absolute; }
   .camera-list {
-    --list-edge-fade: 32px;
-    padding-bottom: calc(var(--safe-bottom) + var(--list-edge-fade) + 20px);
-    scroll-padding-bottom: calc(var(--safe-bottom) + var(--list-edge-fade) + 20px);
-    -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - var(--safe-bottom) - var(--list-edge-fade)), transparent calc(100% - var(--safe-bottom)));
-    mask-image: linear-gradient(to bottom, #000 calc(100% - var(--safe-bottom) - var(--list-edge-fade)), transparent calc(100% - var(--safe-bottom)));
+    padding-bottom:max(12px, var(--safe-bottom), calc(var(--browser-overlap) + 12px));
+    scroll-padding-bottom:max(12px, var(--safe-bottom), calc(var(--browser-overlap) + 12px));
   }
 }
 
