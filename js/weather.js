@@ -96,7 +96,7 @@ const TripWeather = (() => {
     if (![west, east, south, north, size.x, size.y].every(Number.isFinite) || east <= west || north <= south || size.x <= 0 || size.y <= 0) throw new Error('Map area unavailable');
     const project = (lon, lat) => [lon * 20037508.342789244 / 180, Math.log(Math.tan((90 + lat) * Math.PI / 360)) * 6378137];
     const sw = project(west, south), ne = project(east, north);
-    const scale = Math.min(1, (slow ? 512 : 1024) / Math.max(size.x, size.y));
+    const scale = Math.min(1, (slow ? 384 : 768) / Math.max(size.x, size.y));
     return { bbox: [...sw, ...ne].map(n => n.toFixed(1)).join(','),
       width: Math.max(1, Math.round(size.x * scale)), height: Math.max(1, Math.round(size.y * scale)),
       bounds: [[south, west + shift], [north, east + shift]] };
@@ -188,7 +188,7 @@ const TripWeather = (() => {
       const abort = () => controller.abort();
       signal.addEventListener('abort', abort, { once: true });
       if (signal.aborted) controller.abort();
-      const timer = setTimeout(abort, metadata ? 18000 : 12000);
+      const timer = setTimeout(abort, 24000);
       try {
         const response = await this.fetcher(url, { signal: controller.signal, credentials: 'omit', priority: 'low' });
         if (response.status === 429 || response.status === 503) {

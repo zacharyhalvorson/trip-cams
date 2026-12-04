@@ -25,9 +25,9 @@ test('radar time discovery uses actual six-minute steps and rejects unbounded or
 
 test('viewport requests preserve aspect ratio and cap resolution for slow service', () => {
   const map = areaMap();
-  assert.equal(Weather.viewport(map).width,1024);
-  assert.equal(Weather.viewport(map).height,512);
-  assert.equal(Weather.viewport(map,true).width,512);
+  assert.equal(Weather.viewport(map).width,768);
+  assert.equal(Weather.viewport(map).height,384);
+  assert.equal(Weather.viewport(map,true).width,384);
   const area = Weather.viewport(map);
   const url = new URL(Weather.imageURL({time:Date.parse('2026-12-04T16:00Z')},area));
   assert.equal(url.searchParams.get('crs'),'EPSG:3857');
@@ -220,10 +220,10 @@ test('weather deadlines include stalled image bodies and stop both paired reques
     if(url.includes('GetCapabilities'))return metadata(url);
     return {ok:true,status:200,clone:png,blob:()=>new Promise((_,reject)=>options.signal.addEventListener('abort',()=>reject(new DOMException('aborted','AbortError')),{once:true}))};
   });
-  f.click('weatherToggle');await f.flush();assert.ok([...f.timers.values()].some(t=>t.ms===12000));
-  f.run(12000);await f.flush();assert.match(f.e('weatherStatus').textContent,/unavailable/);
+  f.click('weatherToggle');await f.flush();assert.ok([...f.timers.values()].some(t=>t.ms===24000));
+  f.run(24000);await f.flush();assert.match(f.e('weatherStatus').textContent,/unavailable/);
   assert.equal(f.overlays.length,0);assert.equal(f.urls.size,0);
-  assert.equal([...f.timers.values()].filter(t=>t.ms===12000).length,0);f.click('weatherToggle');
+  assert.equal([...f.timers.values()].filter(t=>t.ms===24000).length,0);f.click('weatherToggle');
 });
 
 test('weather byte budget evicts large frames even below the image count limit',async()=>{

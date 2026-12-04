@@ -4,7 +4,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 function fixture(fetch) {
-  const ctx = vm.createContext({ fetch, URL, URLSearchParams, Request, Response, Headers, AbortController, setTimeout, clearTimeout, console });
+  const durations = [];
+  const ctx = vm.createContext({ fetch, URL, URLSearchParams, Request, Response, Headers, AbortController,
+    setTimeout(fn, ms) { durations.push(ms); return setTimeout(fn, ms); }, clearTimeout, console, durations });
   const text = fs.readFileSync(path.join(__dirname, '../cors-proxy/src/index.js'), 'utf8').replace('export default {', 'this.worker = {');
   vm.runInContext(text + '\nthis.list = ibiList;', ctx);
   return ctx;
@@ -59,16 +61,20 @@ test('preflight respects the same origin restrictions as actual requests', async
 
 test('weather relay permits bounded known WMS requests and shares only capabilities at the edge', async () => {
   const Weather = require('../js/weather.js');let calls=0;
-  const f=fixture(async (upstream, options)=>{calls++;assert.equal(options.cf.cacheTtlByStatus['200-299'],new URL(upstream).searchParams.get('request')==='GetCapabilities'?360:0);return new Response('png',{headers:{'content-type':'image/png','Retry-After':'60'}});});
+  const f=fixture(async (upstream, options)=>{calls++;if(!options.cf)return new Response('camera');assert.equal(options.cf.cacheTtlByStatus['200-299'],new URL(upstream).searchParams.get('request')==='GetCapabilities'?360:0);return new Response('png',{headers:{'content-type':'image/png','Retry-After':'60'}});});
   const map={getBounds:()=>({getWest:()=>-126,getEast:()=>-110,getSouth:()=>45,getNorth:()=>56}),getSize:()=>({x:800,y:600})};
   const url=Weather.imageURL({time:Date.parse('2026-12-04T16:54Z')},Weather.viewport(map));
   const request = target=>new Request('https://worker.test/?url='+encodeURIComponent(target),{headers:{Origin:'https://tripcams.pizza'}});
   const good=await f.worker.fetch(request(url));assert.equal(good.status,200);assert.equal(good.headers.get('Access-Control-Expose-Headers'),'Retry-After');
-  const bads=[url.replace('width=800','width=9000'),url.replace('GetMap','GetFeatureInfo'),url.replace('Radar_1km_SfcPrecipType','OtherLayer'),url+'&width=800',url.replace('https:','http:'),url.replace('16%3A54%3A00Z','16%3A54%3A00.000Z'),url+'&layer=OtherLayer'];
+  const oversized=new URL(url);oversized.searchParams.set('width','9000');
+  const bads=[oversized.href,url.replace('GetMap','GetFeatureInfo'),url.replace('Radar_1km_SfcPrecipType','OtherLayer'),url+'&width=800',url.replace('https:','http:'),url.replace('16%3A54%3A00Z','16%3A54%3A00.000Z'),url+'&layer=OtherLayer'];
   for(const bad of bads)assert.equal((await f.worker.fetch(request(bad))).status,400,bad);
   const caps='https://geo.weather.gc.ca/geomet?service=WMS&version=1.3.0&request=GetCapabilities&layer=Radar_1km_SfcPrecipType';
   assert.equal((await f.worker.fetch(request(caps))).status,200);
   assert.equal(calls,2);
+  assert.ok(f.durations.every(ms=>ms===18000));
+  await f.worker.fetch(request('https://www.drivebc.ca/api/webcams'));
+  assert.equal(f.durations.at(-1),8000);
 });
 
 test('forecast relay requires a pinned reference and never browser-caches XML image errors',async()=>{

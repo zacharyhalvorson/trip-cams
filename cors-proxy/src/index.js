@@ -237,7 +237,9 @@ async function proxy(request, url, origin) {
 
   try {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8000);
+    // Cold GeoMet viewport rendering can take longer than camera JSON. Keep
+    // the camera deadline short without cutting every cold radar render off.
+    const timer = setTimeout(() => controller.abort(), weather ? 18000 : 8000);
     let proxyResponse, body;
     try {
       proxyResponse = await fetch(reencode(targetUrl), {
