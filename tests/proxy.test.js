@@ -3,11 +3,12 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-function fixture(fetch) {
+function fixture(fetch, caches) {
   const durations = [];
-  const ctx = vm.createContext({ fetch, URL, URLSearchParams, Request, Response, Headers, AbortController,
+  const ctx = vm.createContext({ fetch, caches, URL, URLSearchParams, Request, Response, Headers, AbortController,
+    WeatherPalette:require('../js/weather-palette.js'),Uint8Array,TextDecoder,
     setTimeout(fn, ms) { durations.push(ms); return setTimeout(fn, ms); }, clearTimeout, console, durations });
-  const text = fs.readFileSync(path.join(__dirname, '../cors-proxy/src/index.js'), 'utf8').replace('export default {', 'this.worker = {');
+  const text = fs.readFileSync(path.join(__dirname, '../cors-proxy/src/index.js'), 'utf8').replace(/^import .*;\n/, '').replace('export default {', 'this.worker = {');
   vm.runInContext(text + '\nthis.list = ibiList;', ctx);
   return ctx;
 }
@@ -63,16 +64,16 @@ test('weather relay permits bounded known WMS requests and shares only capabilit
   const Weather = require('../js/weather.js');let calls=0;
   const f=fixture(async (upstream, options)=>{calls++;if(!options.cf)return new Response('camera');assert.equal(options.cf.cacheTtlByStatus['200-299'],new URL(upstream).searchParams.get('request')==='GetCapabilities'?360:0);return new Response('png',{headers:{'content-type':'image/png','Retry-After':'60'}});});
   const map={getBounds:()=>({getWest:()=>-126,getEast:()=>-110,getSouth:()=>45,getNorth:()=>56}),getSize:()=>({x:800,y:600})};
-  const url=Weather.imageURL({time:Date.parse('2026-12-04T16:54Z')},Weather.viewport(map));
+  const url=Weather.imageURL({mode:'hour',reference:'2026-12-04T16:48:00Z',time:Date.parse('2026-12-04T16:54Z')},Weather.viewport(map));
   const request = target=>new Request('https://worker.test/?url='+encodeURIComponent(target),{headers:{Origin:'https://tripcams.pizza'}});
   const good=await f.worker.fetch(request(url));assert.equal(good.status,200);assert.equal(good.headers.get('Access-Control-Expose-Headers'),'Retry-After');
   const oversized=new URL(url);oversized.searchParams.set('width','9000');
-  const bads=[oversized.href,url.replace('GetMap','GetFeatureInfo'),url.replace('Radar_1km_SfcPrecipType','OtherLayer'),url+'&width=800',url.replace('https:','http:'),url.replace('16%3A54%3A00Z','16%3A54%3A00.000Z'),url+'&layer=OtherLayer'];
+  const bads=[oversized.href,url.replace('GetMap','GetFeatureInfo'),url.replace('Radar_1km_RainPrecipRate-Extrapolation','OtherLayer'),url+'&width=800',url.replace('https:','http:'),url.replace('16%3A54%3A00Z','16%3A54%3A00.000Z'),url+'&layer=OtherLayer'];
   for(const bad of bads)assert.equal((await f.worker.fetch(request(bad))).status,400,bad);
   const caps='https://geo.weather.gc.ca/geomet?service=WMS&version=1.3.0&request=GetCapabilities&layer=Radar_1km_SfcPrecipType';
   assert.equal((await f.worker.fetch(request(caps))).status,200);
   assert.equal(calls,2);
-  assert.ok(f.durations.every(ms=>ms===18000));
+  assert.ok(f.durations.every(ms=>ms===18000||ms===40000));
   await f.worker.fetch(request('https://www.drivebc.ca/api/webcams'));
   assert.equal(f.durations.at(-1),8000);
 });
@@ -86,4 +87,28 @@ test('forecast relay requires a pinned reference and never browser-caches XML im
   const response=await f.worker.fetch(request(target));assert.equal(response.headers.get('Cache-Control'),'no-store');
   const missing=new URL(target);missing.searchParams.delete('DIM_REFERENCE_TIME');
   assert.equal((await f.worker.fetch(request(missing.href))).status,400);
+});
+
+test('validated forecast edge cache reuses PNGs without leaking caller CORS origins',async()=>{
+  const entries=new Map();let calls=0;
+  const edge={match:async key=>entries.get(key.url)?.clone(),put:async(key,value)=>entries.set(key.url,value.clone())};
+  const f=fixture(async upstream=>{calls++;const url=new URL(upstream);assert.equal(url.searchParams.get('styles'),'');assert.match(url.searchParams.get('SLD_BODY'),/StyledLayerDescriptor/);
+    return new Response(new Uint8Array([137,80,78,71,13,10,26,10,0]),{headers:{'Content-Type':'image/png'}});},{default:edge});
+  const Weather=require('../js/weather.js');const map={getBounds:()=>({getWest:()=>-126,getEast:()=>-110,getSouth:()=>45,getNorth:()=>56}),getSize:()=>({x:800,y:600})};
+  const target=Weather.imageURL({mode:'model',time:Date.parse('2026-12-05T04:00Z'),reference:'2026-12-04T12:00:00Z'},Weather.viewport(map));
+  const request=origin=>new Request('https://worker.test/?url='+encodeURIComponent(target),{headers:{Origin:origin}});
+  const first=await f.worker.fetch(request('https://tripcams.pizza'));assert.equal(first.status,200);assert.equal(entries.size,1);
+  const hit=await f.worker.fetch(request('http://localhost:8081'));assert.equal(calls,1);assert.equal(hit.headers.get('Access-Control-Allow-Origin'),'http://localhost:8081');assert.equal(hit.headers.get('X-Tripcams-Weather-Cache'),'hit');
+  assert.equal([...entries.values()][0].headers.has('Access-Control-Allow-Origin'),false);
+});
+test('weather edge cache rejects XML exceptions and bounded streaming rejects oversized bodies',async()=>{
+  let puts=0;
+  const Weather=require('../js/weather.js');const area={bbox:'-14000000,5000000,-12000000,7000000',width:256,height:256};
+  const target=Weather.imageURL({mode:'hour',time:Date.parse('2026-12-04T18:42Z'),reference:'2026-12-04T18:36:00Z'},area);
+  const request=()=>new Request('https://worker.test/?url='+encodeURIComponent(target));
+  const caches={default:{match:async()=>null,put:async()=>puts++}};
+  const xml=fixture(async()=>new Response('<ServiceException/>',{headers:{'Content-Type':'text/xml'}}),caches);
+  assert.equal((await xml.worker.fetch(request())).headers.get('Cache-Control'),'no-store');assert.equal(puts,0);
+  const large=fixture(async()=>new Response(new Uint8Array(1500001),{headers:{'Content-Type':'image/png'}}),caches);
+  assert.equal((await large.worker.fetch(request())).status,502);assert.equal(puts,0);
 });

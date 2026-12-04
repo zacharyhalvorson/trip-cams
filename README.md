@@ -12,7 +12,7 @@ Trip Cams is a progressive web app that shows real-time highway camera feeds alo
 - **35 camera regions** — live feeds from 11 Canadian provinces/territories and 24 US states, with cameras detected automatically based on your route
 - **Smart corridor filtering** — 1 km buffer along OSRM road geometry for precise camera matching; falls back to 25 km for predefined routes or 5 km for straight-line segments
 - **Interactive map** with clustered markers, satellite view toggle, and route polyline
-- **Weather radar and forecast** — current/past radar, short-range radar projection, a separate 12-hour model forecast, playback, and dynamic radar coverage masks
+- **Weather radar and forecast** — auto-looping observed radar and forecasts in a single 1h/12h timeline, an intensity legend popover, and provider camera replay
 - **Synced map + list** — scroll the camera list and the map follows, or pan the map and the list scrolls to the nearest camera
 - **Progressive loading** — camera regions fetch in parallel and render as they arrive
 - **Works offline** — service worker caches cameras, images, and map tiles so the app stays usable on spotty highway connections
@@ -100,18 +100,29 @@ The Cloudflare worker in `cors-proxy/` is deployed separately from GitHub Pages.
 reviewed timeout, pagination validation, and request coalescing changes require a worker
 deployment as well as the website deployment.
 
-Weather is off by default and uses [ECCC / MSC GeoMet](https://eccc-msc.github.io/open-data/msc-data/obs_radar/readme_radar_geomet_en/).
-Turning it on loads only the visible map and selected time, with past radar available
-at six-minute intervals. Precipitation types are estimates, not measurements of road ice.
-Next 1h uses experimental radar extrapolation and its observed coverage at the projection's
-reference time. Next 12h uses hourly HRDPS model precipitation rates, with each image pinned
-to a specific model run. Both forecasts show rain-equivalent intensity rather than claiming
-to forecast precipitation type. Model coverage varies; blank areas are not confirmation of
-dry weather. The source, actual frame time, and forecast run stay visible.
-Hatching marks missing radar coverage. The timestamp always describes the image actually
-displayed; failed updates keep the previous image. Viewed frames have their own bounded
-cache and work offline where saved, without displacing camera images. Playback stops
-when hidden or when moving the map. No bulk radar downloads are performed.
+Weather is off by default. [RainViewer](https://www.rainviewer.com/api/weather-maps-api.html)
+provides observed radar at ten-minute intervals; at most four CDN tiles cover the visible
+map. Turning weather on starts playback. The 1h/12h control combines past observations
+and future precipitation in one timeline, with Now marking the transition. The info button
+shows a shared blue-to-yellow relative-intensity legend and source attribution.
+
+[ECCC / MSC GeoMet](https://eccc-msc.github.io/open-data/msc-geomet/wms_en/)
+provides experimental radar extrapolation for 1h and hourly HRDPS rain-equivalent rates
+for 12h. Forecasts are pinned to their model run and load independently of observed radar;
+cold forecast renders can take tens of seconds. The proxy caches only validated PNGs,
+and applies a trusted shared intensity style. Gray areas may lack radar coverage; blank
+forecast areas may lack model data. These are not road-ice or precipitation-type predictions.
+
+Only ready frames play; scrubbing selects the nearest actual frame and pauses playback.
+Failed updates keep the previous image and its timestamp. Viewed weather has a separate
+80-image/12 MiB cache. A per-browser 80-tile/minute budget stays below RainViewer's public
+limit, and pans within the same snapped region reuse data. Hiding weather or the page
+cancels image work; a manually paused timeline stays paused after returning.
+
+DriveBC's public ReplayTheDay service supplies actual earlier camera captures when
+available (closest preceding capture within 15 minutes). Other cameras are labeled Latest
+rather than presenting current images as historical. Forecast time holds and dims the latest
+camera image. There is no continuous recording service or archival storage.
 
 ## Camera Data Sources
 

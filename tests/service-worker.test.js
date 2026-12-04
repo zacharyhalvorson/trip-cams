@@ -168,6 +168,6 @@ test('weather timestamps use their own cache instead of displacing camera data',
     await f.get(url);await f.get(url);
   }
   assert.equal(calls,4);assert.equal(f.stores.size,0);
-  await f.caches.open('tripcams-weather-v1');const jobs=[];f.events.activate[0]({waitUntil:p=>jobs.push(p)});await Promise.all(jobs);
-  assert.ok((await f.caches.keys()).includes('tripcams-weather-v1'));
+  await f.caches.open('tripcams-weather-v2');const jobs=[];f.events.activate[0]({waitUntil:p=>jobs.push(p)});await Promise.all(jobs);
+  assert.ok((await f.caches.keys()).includes('tripcams-weather-v2'));
 });

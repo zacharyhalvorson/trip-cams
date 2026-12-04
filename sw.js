@@ -1,8 +1,8 @@
 /* Trip Cams: versioned app shell plus bounded runtime caches. */
-const CACHE_NAME = 'tripcams-v51';
+const CACHE_NAME = 'tripcams-v52';
 const STATIC_ASSETS = [
   './', 'index.html', 'css/styles.css', 'js/app.js', 'js/api.js',
-  'js/cameras.js', 'js/map.js', 'js/weather.js', 'data/route.json', 'data/region-bounds.json',
+  'js/cameras.js', 'js/map.js', 'js/weather.js', 'js/weather-palette.js', 'js/camera-timeline.js', 'data/route.json', 'data/region-bounds.json',
   'data/cameras-ab.json', 'data/cameras-bc.json', 'data/cameras-wa.json',
   'img/placeholder.svg', 'img/icon-192.png', 'img/icon-512.png',
   'img/apple-touch-icon.png', 'img/favicon.png', 'manifest.json',
@@ -33,7 +33,7 @@ self.addEventListener('message', event => {
 });
 self.addEventListener('activate', event => {
   event.waitUntil((async () => {
-    const keep = new Set([CACHE_NAME, API_CACHE, IMAGE_CACHE, TILE_CACHE, META_CACHE, 'tripcams-weather-v1']);
+    const keep = new Set([CACHE_NAME, API_CACHE, IMAGE_CACHE, TILE_CACHE, META_CACHE, 'tripcams-weather-v2']);
     // Only clean our caches; preserve other applications on the same origin.
     await Promise.all((await caches.keys()).filter(k => k.startsWith('tripcams-') && !keep.has(k)).map(k => caches.delete(k)));
     await self.clients.claim();
@@ -121,7 +121,7 @@ async function handleRequest(request, background, clientId) {
   const url = new URL(request.url);
   // Weather owns its timestamped, bounded cache. Never place radar frames in
   // the camera/API caches or replace a requested time with a different one.
-  if (url.hostname === 'geo.weather.gc.ca' ||
+  if (url.hostname === 'geo.weather.gc.ca' || url.hostname === 'api.rainviewer.com' || url.hostname === 'tilecache.rainviewer.com' ||
       (url.hostname === 'trip-cams-cors.road-trip-cameras-app.workers.dev' &&
        url.searchParams.get('url')?.startsWith('https://geo.weather.gc.ca/geomet?'))) return fetch(request);
   // A shell release is immutable. Revalidating individual JS files in this

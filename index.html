@@ -96,14 +96,22 @@
     <button class="map-toggle weather-toggle" id="weatherToggle" aria-label="Toggle weather radar" aria-pressed="false" aria-controls="weatherPanel" title="Weather radar">
       <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M7 16a4 4 0 1 1 .8-7.9A6 6 0 0 1 19 10a3 3 0 0 1 0 6H7Z"/><path d="m8 19-1 2m6-2-1 2m6-2-1 2"/></svg>
     </button>
-    <section class="weather-panel" id="weatherPanel" aria-label="Weather radar" hidden>
-      <div class="weather-heading"><div class="weather-modes" role="group" aria-label="Weather view"><button id="weatherMode-radar" aria-pressed="true" type="button">Radar</button><button id="weatherMode-hour" aria-pressed="false" type="button">Next 1h</button><button id="weatherMode-model" aria-pressed="false" type="button">Next 12h</button></div><button id="weatherNow" type="button">Now ↻</button></div>
-      <div class="weather-timeline"><button id="weatherPlay" type="button" aria-label="Play radar" aria-pressed="false" disabled>▶</button><input id="weatherTime" type="range" min="0" max="0" value="0" step="1" aria-label="Radar time" disabled></div>
-      <div class="weather-range"><span id="weatherRangeStart">Past 3h</span><span id="weatherRangeEnd">Latest</span></div>
-      <div class="weather-legend" id="weatherLegend"><span><i class="weather-rain"></i>Rain</span><span><i class="weather-mix"></i>Mix</span><span><i class="weather-snow"></i>Snow</span><span><i class="weather-freezing"></i>Freezing rain</span><span><i class="weather-hail"></i>Hail/rain</span></div>
-      <strong class="weather-stamp" id="weatherStamp">Precipitation radar</strong>
-      <p class="weather-status" id="weatherStatus" role="status">Loading radar…</p>
-      <a class="weather-credit" id="weatherCredit" href="https://eccc-msc.github.io/open-data/msc-data/obs_radar/readme_radar_geomet_en/" target="_blank" rel="noopener">ECCC / MSC · Estimated precipitation type</a>
+    <section class="weather-panel" id="weatherPanel" aria-label="Precipitation timeline" hidden>
+      <div class="weather-controls">
+        <button id="weatherPlay" type="button" aria-label="Pause weather animation" aria-pressed="true" disabled>Ⅱ</button>
+        <div class="weather-caption"><strong id="weatherStamp">Precipitation</strong><span id="weatherStatus" role="status">Loading radar…</span></div>
+        <div class="weather-segments" role="group" aria-label="Timeline forecast length"><button id="weatherRange1" type="button" aria-pressed="true">1h</button><button id="weatherRange12" type="button" aria-pressed="false">12h</button></div>
+        <button class="weather-info-btn" id="weatherInfo" type="button" aria-label="Precipitation information" aria-expanded="false" aria-controls="weatherPopover">ⓘ</button>
+      </div>
+      <div class="weather-track"><input id="weatherTime" type="range" min="0" max="0" value="0" step="60000" aria-label="Weather time" disabled><button id="weatherNow" type="button" aria-label="Return to latest radar" title="Latest radar"></button><div class="weather-ticks" id="weatherTicks" aria-hidden="true"></div></div>
+      <div class="weather-popover" id="weatherPopover" role="dialog" aria-label="Precipitation legend" hidden>
+        <div class="weather-popover-heading"><strong>Precipitation</strong><button id="weatherInfoClose" type="button" aria-label="Close precipitation information">×</button></div>
+        <div class="weather-legend"><div class="weather-legend-ramp"></div><div class="weather-legend-labels"><span>Extreme</span><span>Heavy</span><span>Moderate</span><span>Light</span></div></div>
+        <p>Relative intensity. The timeline moves from observed radar into forecast at Now. Gray areas may lack radar coverage; blank forecast areas may lack model data.</p>
+        <p>Cameras with replay show the closest earlier image. Other cameras hold their latest image. Forecast camera images are held and dimmed.</p>
+        <p id="weatherSourceDetail">Observed radar. Composite times may differ from individual radar scans.</p>
+        <div id="weatherCredit"><a href="https://www.rainviewer.com/" target="_blank" rel="noopener">RainViewer radar</a> · <a href="https://eccc-msc.github.io/open-data/msc-data/obs_radar/readme_radar_geomet_en/" target="_blank" rel="noopener">ECCC / MSC forecast</a></div>
+      </div>
     </section>
     <button class="map-center-btn" id="centerMapBtn" aria-label="Center on my location">
       <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
@@ -176,6 +184,8 @@
   <script src="js/cameras.js" defer></script>
   <script src="js/api.js" defer></script>
   <script src="js/map.js" defer></script>
+  <script src="js/weather-palette.js" defer></script>
+  <script src="js/camera-timeline.js" defer></script>
   <script src="js/weather.js" defer></script>
   <script src="js/app.js" defer></script>
 </body>

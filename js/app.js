@@ -211,6 +211,7 @@ const App = (() => {
     bindEvents();
     registerServiceWorker();
     TripMap.init();
+    if (typeof CameraTimeline !== 'undefined') CameraTimeline.init();
     TripWeather.init(TripMap.getMap());
 
     // Sync CSS --header-height with actual header size
@@ -1147,7 +1148,7 @@ const App = (() => {
       card.innerHTML = `
         <div class="camera-thumb">
           <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
-               data-src="${_esc(imgSrc)}"
+               data-src="${_esc(imgSrc)}" data-camera-id="${_esc(cam.id)}"
                alt="${_esc(cam.name)}"
                width="640" height="360"
                loading="lazy">
@@ -1203,7 +1204,7 @@ const App = (() => {
       return `
         <div class="cluster-slide" data-cam-id="${cam.id}" data-slide-idx="${i}">
           <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
-               data-src="${_esc(imgSrc)}"
+               data-src="${_esc(imgSrc)}" data-camera-id="${_esc(cam.id)}"
                alt="${_esc(cam.name)}"
                width="640" height="360"
                loading="lazy">
@@ -1482,10 +1483,11 @@ const App = (() => {
     if (!original) return;
     img.dataset.originalSrc = original;
     img.loading = 'eager';
+    img.onload = null;
     img.onerror = () => { img.onerror = null; img.src = 'img/placeholder.svg'; img.alt += ' — image unavailable'; };
     const url = new URL(cacheBustUrl(original), window.location.href);
     if (force) { url.searchParams.set('_fresh', '1'); url.searchParams.set('_t', String(Date.now())); }
-    img.src = url.href;
+    if (typeof CameraTimeline === 'undefined' || !CameraTimeline.show(img, url.href, img.dataset.cameraId, true)) img.src = url.href;
     img.removeAttribute('data-src');
   }
   let _lazyObserver = null;
@@ -2317,7 +2319,7 @@ const App = (() => {
 
       // Build slides
       const slidesHtml = cams.map((c) =>
-        `<div class="cluster-slide"><img data-src="${_esc(c.imageUrl || 'img/placeholder.svg')}" alt="${_esc(c.name)}"></div>`
+        `<div class="cluster-slide"><img data-camera-id="${_esc(c.id)}" data-src="${_esc(c.imageUrl || 'img/placeholder.svg')}" alt="${_esc(c.name)}"></div>`
       ).join('');
 
       // Dots
@@ -2425,7 +2427,7 @@ const App = (() => {
       // Single camera — just an image
       const cam = currentModalCamera;
       container.innerHTML = `
-        <img id="modalImage" alt="${_esc(cam.name)}" src="${_esc(cacheBustUrl(cam.imageUrl || 'img/placeholder.svg'))}">
+        <img id="modalImage" data-camera-id="${_esc(cam.id)}" alt="${_esc(cam.name)}" data-src="${_esc(cacheBustUrl(cam.imageUrl || 'img/placeholder.svg'))}">
         <div class="modal-loading" id="modalLoading"><div class="spinner"></div></div>
       `;
     }
@@ -2451,7 +2453,9 @@ const App = (() => {
       const url = new URL(cacheBustUrl(img.dataset.src || currentModalCamera.imageUrl), window.location.href);
       if (force) { url.searchParams.set('_t', String(Date.now())); url.searchParams.set('_fresh', '1'); }
       loading?.classList.add('active');
-      img.src = url.href;
+      img.dataset.originalSrc = url.href;
+      if (typeof CameraTimeline === 'undefined' || !CameraTimeline.show(img, url.href, currentModalCamera?.id, true)) img.src = url.href;
+      else stop();
       img.removeAttribute('data-src');
     } else if (!img.complete) loading?.classList.add('active');
     if (img.complete && img.naturalWidth) stop();

@@ -1,3 +1,4 @@
+import WeatherPalette from '../../js/weather-palette.js';
 /**
  * CORS Proxy for Trip Cams
  *
@@ -116,7 +117,7 @@ function jsonResponse(body, status, origin, extra = {}) {
 const pendingAggregates = new Map();
 
 export default {
-  async fetch(request) {
+  async fetch(request, _env, ctx) {
     const origin = request.headers.get('Origin');
 
     if (!isOriginAllowed(origin)) return jsonResponse({ error: 'Origin not allowed' }, 403, origin);
@@ -161,7 +162,7 @@ export default {
       }
     }
 
-    return proxy(request, url, origin);
+    return proxy(request, url, origin, ctx);
   },
 };
 
@@ -189,6 +190,7 @@ function reencode(target) {
 // GeoMet accepts one layer per request. Constrain the public weather relay to
 // the small metadata/viewport requests the app actually displays.
 const WEATHER_LAYERS = new Map([
+  ['RADAR_1KM_RRAI', 'Radar-Rain_8colors'],
   ['Radar_1km_SfcPrecipType', 'SfcPrecipType_Dis'],
   ['Radar-Coverage_SfcPrecipType-Inverted', 'Radar-Coverage_Inv-HatchFill'],
   ['Radar_1km_RainPrecipRate-Extrapolation', 'Radar-Rain_8colors'],
@@ -203,7 +205,8 @@ function validWeatherTarget(target) {
   if (p.get('service') !== 'WMS' || p.get('version') !== '1.3.0') return false;
   if (p.get('request') === 'GetCapabilities') return p.size === 4 && WEATHER_LAYERS.has(p.get('layer'));
   if (p.get('request') !== 'GetMap' || p.has('layer') || !WEATHER_LAYERS.has(p.get('layers'))) return false;
-  if (p.get('styles') !== WEATHER_LAYERS.get(p.get('layers')) || p.get('crs') !== 'EPSG:3857' || p.get('format') !== 'image/png' || p.get('transparent') !== 'true') return false;
+  const custom = p.get('styles') === 'tripcams-precip-v2' && ['RADAR_1KM_RRAI','Radar_1km_RainPrecipRate-Extrapolation','HRDPS.CONTINENTAL_RT'].includes(p.get('layers'));
+  if ((!custom && p.get('styles') !== WEATHER_LAYERS.get(p.get('layers'))) || p.get('crs') !== 'EPSG:3857' || p.get('format') !== 'image/png' || p.get('transparent') !== 'true') return false;
   if (![p.get('width'), p.get('height')].every(n => /^\d{1,4}$/.test(n || '') && Number(n) > 0 && Number(n) <= 1024)) return false;
   const bbox = (p.get('bbox') || '').split(',').map(Number);
   if (bbox.length !== 4 || !bbox.every(n => Number.isFinite(n) && Math.abs(n) <= 20037509) || bbox[0] >= bbox[2] || bbox[1] >= bbox[3]) return false;
@@ -212,7 +215,7 @@ function validWeatherTarget(target) {
   return validTime(p.get('TIME')) && (forecast ? validTime(p.get('DIM_REFERENCE_TIME')) : !p.has('DIM_REFERENCE_TIME'));
 }
 
-async function proxy(request, url, origin) {
+async function proxy(request, url, origin, ctx) {
   const targetUrl = resolveTarget(url);
   if (!targetUrl) {
     return jsonResponse({ error: 'Usage: ?url=<encoded-url>' }, 400, origin);
@@ -235,14 +238,36 @@ async function proxy(request, url, origin) {
   const weather = parsedTarget.hostname === 'geo.weather.gc.ca';
   if (weather && !validWeatherTarget(parsedTarget)) return jsonResponse({ error: 'Invalid weather request' }, 400, origin);
 
+  // Cache only validated public payloads, before attaching caller-specific
+  // CORS headers. Immutable time/run/area keys are shared across devices.
+  const cacheKey = new Request(new URL('/weather-cache/v2?url=' + encodeURIComponent(reencode(targetUrl)), request.url));
+  let edge = null;
+  if (weather && request.method === 'GET') {
+    try {
+      edge = globalThis.caches?.default;
+      const hit = await edge?.match(cacheKey);
+      if (hit) {
+        const headers = new Headers(hit.headers);
+        for (const [key,value] of Object.entries(corsHeaders(origin))) headers.set(key,value);
+        headers.set('X-Tripcams-Weather-Cache','hit');
+        return new Response(hit.body,{status:hit.status,headers});
+      }
+    } catch { /* Edge cache is optional. */ }
+  }
+
   try {
     const controller = new AbortController();
     // Cold GeoMet viewport rendering can take longer than camera JSON. Keep
     // the camera deadline short without cutting every cold radar render off.
-    const timer = setTimeout(() => controller.abort(), weather ? 18000 : 8000);
+    const timer = setTimeout(() => controller.abort(), weather ? (parsedTarget.searchParams.get('request')==='GetMap'?40000:18000) : 8000);
     let proxyResponse, body;
     try {
-      proxyResponse = await fetch(reencode(targetUrl), {
+      const upstream = new URL(reencode(targetUrl));
+      if (weather && upstream.searchParams.get('styles') === 'tripcams-precip-v2') {
+        upstream.searchParams.set('styles','');
+        upstream.searchParams.set('SLD_BODY',WeatherPalette.sld(upstream.searchParams.get('layers')));
+      }
+      proxyResponse = await fetch(upstream.href, {
         method: request.method,
         headers: UPSTREAM_HEADERS,
         redirect: 'follow',
@@ -254,10 +279,29 @@ async function proxy(request, url, origin) {
           '400-599': 0,
         } } } : {}),
       });
-      body = request.method === 'HEAD' ? null : await proxyResponse.arrayBuffer();
+      if(request.method==='HEAD')body=null;
+      else if(weather){
+        const limit=parsedTarget.searchParams.get('request')==='GetMap'?1500000:150000;
+        const reader=proxyResponse.body?.getReader(),chunks=[];let size=0;
+        if(reader){while(true){const {done,value}=await reader.read();if(done)break;size+=value.byteLength;if(size>limit){await reader.cancel();throw new Error('Weather response exceeds size limit');}chunks.push(value);}}
+        const bytes=new Uint8Array(size);let offset=0;for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.byteLength;}body=bytes.buffer;
+      }else body=await proxyResponse.arrayBuffer();
     } finally { clearTimeout(timer); }
 
     const headers = new Headers(proxyResponse.headers);
+    if (weather && edge && proxyResponse.ok && body) {
+      const bytes = new Uint8Array(body);
+      const image = parsedTarget.searchParams.get('request') === 'GetMap';
+      const valid = image ? headers.get('Content-Type')?.startsWith('image/png') && bytes.length <= 1500000 && [137,80,78,71,13,10,26,10].every((v,i)=>bytes[i]===v)
+        : bytes.length <= 150000 && new TextDecoder().decode(bytes).includes('<WMS_Capabilities');
+      if (valid) {
+        const cachedHeaders = new Headers(headers);
+        cachedHeaders.delete('Set-Cookie'); cachedHeaders.delete('Vary');
+        cachedHeaders.set('Cache-Control',`public, max-age=${image ? 86400 : 180}`);
+        const save = edge.put(cacheKey,new Response(body.slice(0),{headers:cachedHeaders})).catch(()=>{});
+        if (ctx) ctx.waitUntil(save); else await save;
+      }
+    }
     for (const [key, value] of Object.entries(corsHeaders(origin))) {
       headers.set(key, value);
     }
