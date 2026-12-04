@@ -1,8 +1,8 @@
 /* Trip Cams: versioned app shell plus bounded runtime caches. */
-const CACHE_NAME = 'tripcams-v61';
+const CACHE_NAME = 'tripcams-v62';
 const STATIC_ASSETS = [
   './', 'index.html', 'css/styles.css', 'js/app.js', 'js/viewport.js', 'js/api.js',
-  'js/cameras.js', 'js/map.js', 'js/weather.js', 'js/weather-palette.js', 'js/camera-timeline.js', 'data/route.json', 'data/region-bounds.json',
+  'js/cameras.js', 'js/map.js', 'js/basemap.js', 'js/status-bar.js', 'js/scroll-follow.js', 'js/weather.js', 'js/weather-palette.js', 'js/camera-timeline.js', 'data/route.json', 'data/region-bounds.json',
   'data/cameras-ab.json', 'data/cameras-bc.json', 'data/cameras-wa.json',
   'img/placeholder.svg', 'img/icon-192.png', 'img/icon-512.png',
   'img/apple-touch-icon.png', 'img/favicon.png', 'manifest.json',
@@ -12,6 +12,7 @@ const STATIC_ASSETS = [
   'vendor/leaflet/images/layers-2x.png',
   'vendor/markercluster/MarkerCluster.css', 'vendor/markercluster/MarkerCluster.Default.css',
   'vendor/markercluster/leaflet.markercluster.js',
+  'vendor/protomaps/protomaps-leaflet.js',
 ];
 const API_CACHE = 'tripcams-api-v2';
 const IMAGE_CACHE = 'tripcams-images-v2';
@@ -188,7 +189,8 @@ async function reportSavedImage(clientId, at) {
 }
 function isRoutingApi(url) { return url.hostname === 'router.project-osrm.org'; }
 function isMapTile(url) {
-  return url.hostname.endsWith('.arcgisonline.com') || url.hostname === 'who.maptiles.arcgis.com' || url.hostname.endsWith('.tile.openstreetmap.org');
+  return url.hostname.endsWith('.arcgisonline.com') || url.hostname === 'who.maptiles.arcgis.com' ||
+    (url.hostname === 'tiles.openfreemap.org' && url.pathname.endsWith('.pbf')) || url.hostname.endsWith('.tile.openstreetmap.org');
 }
 function isCameraImage(url) {
   if (url.pathname.startsWith('/api/')) return false;

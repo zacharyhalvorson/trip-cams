@@ -56,22 +56,22 @@ function fixture(fetcher = async () => new Response('live')) {
 }
 const opaque = { ok: false, type: 'opaque', status: 0, clone() { return this; } };
 
-test('gray map tiles and both reference layers stay distinct and available offline', async () => {
+test('vector map data and satellite images stay distinct and available offline', async () => {
   let requests = 0;
   const f = fixture(async request => {
     requests++;
     return new Response(new URL(request.url).pathname);
   });
-  const base = 'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/8/89/41';
-  const reference = 'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Reference/MapServer/tile/8/89/41';
-  const labels = 'https://who.maptiles.arcgis.com/arcgis/rest/services/World_Hybrid_Overlay/MapServer/tile/8/89/41';
-  for (const url of [base, reference, labels]) await f.get(url);
+  const base = 'https://tiles.openfreemap.org/planet/20261122_124456_pt/8/41/89.pbf';
+  const imagery = 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/8/89/41';
+  for (const url of [base, imagery]) await f.get(url);
   f.advance(2 * 24 * 60 * 60 * 1000);
   f.self.navigator.onLine = false;
-  for (const url of [base, reference, labels]) {
+  for (const url of [base, imagery]) {
     assert.equal(await (await f.get(url)).text(), new URL(url).pathname);
   }
-  assert.equal(requests, 3);
+  assert.equal(requests, 2);
+  assert.equal(f.messages.length, 0, 'offline map tiles must not produce camera warnings');
 });
 
 test('opaque camera images survive an offline restart and a cache-buster change', async () => {

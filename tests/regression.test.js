@@ -40,7 +40,7 @@ function appFixture() {
     readyState: 'loading', visibilityState: 'visible', body: element(),
     createElement: () => element(), querySelector: get, getElementById: id => get('#' + id),
   });
-  const moves = [], locations = [], fits = [], timers = [];
+  const moves = [], locations = [], fits = [], timers = [], frames = [], follows = [];
   const context = vm.createContext({
     document, console, AbortController,
     window: { matchMedia: () => ({ matches: false }) },
@@ -48,10 +48,15 @@ function appFixture() {
     TripMap: {
       invalidateSize() {}, fitToRoute: (...args) => fits.push(args), showUserLocation: (...args) => locations.push(args),
       panTo: (...args) => moves.push(args),
+      cancelPendingMoves() {}, highlightMarkerVisual() {},
+      beginScrollTracking: (...args) => follows.push(['begin', ...args]),
+      followScrollPosition: (...args) => follows.push(['follow', ...args]),
     },
     API: {}, Cameras: {},
     // Keep animation/debounce timers pending; these tests exercise event routing.
-    setTimeout: fn => { timers.push(fn); return timers.length; }, clearTimeout() {}, requestAnimationFrame() {},
+    setTimeout: fn => { timers.push(fn); return timers.length; }, clearTimeout() {},
+    requestAnimationFrame: fn => { frames.push(fn); return frames.length; },
+    cancelAnimationFrame: id => { frames[id - 1] = null; },
   });
   // Expose closure functions only inside the isolated test VM; production has
   // no test hooks and still boots through its real DOMContentLoaded listener.
@@ -72,6 +77,8 @@ function appFixture() {
     configureRefresh(fn) { refreshCameraData = fn; },
     refreshCameras: refreshCameraData,
     configureCameraRefresh(load, image) { loadCameras = load; loadListImage = image; },
+    tracking(cameras, path = []) { filteredCameras = cameras; currentWaypoints = path; setupScrollTracking(cameras); },
+    navigateIncident: _navigateToIncident,
     configure(api, cameras, onRender) {
       Object.assign(API, api);
       fromStop = { region: 'WA', source: 'geocode' };
@@ -82,9 +89,12 @@ function appFixture() {
       applyFilters = () => onRender(allCameras.map(c => c.id));
     }
   };`;
+  vm.runInContext(source('js/status-bar.js'), context);
+  vm.runInContext(source('js/scroll-follow.js'), context);
   vm.runInContext(source('js/app.js').replace('return { init };', hooks) + '\nthis.app = App;', context);
   context.app.setup();
-  return { app: context.app, document, window: context.window, get, moves, locations, fits, timers };
+  return { app: context.app, document, window: context.window, get, moves, locations, fits, timers, follows,
+    flushFrames() { const pending = frames.splice(0); pending.forEach(fn => fn?.()); } };
 }
 
 const touch = (target, y, count = 1) => ({ target, touches: Array.from({ length: count }, () => ({ clientY: y })) });
@@ -238,6 +248,74 @@ test('list swipe still opens the sheet; adding a finger cancels sheet gestures',
   f.document.dispatch('touchend');
   f.document.dispatch('touchstart', touch(list, 300));
   f.document.dispatch('touchmove', touch(list, 200));
+  assert.equal(f.get('#sheet').classList.contains('revealed'), true);
+});
+
+test('sheet reveal owns the entire gesture so iOS cannot scroll the document behind the header', () => {
+  const f = appFixture(), list = f.get('#cameraList');
+  f.document.dispatch('touchstart', touch(list, 500));
+  for (const y of [495, 450, 350]) {
+    let prevented = false;
+    f.document.dispatch('touchmove', { ...touch(list, y), preventDefault() { prevented = true; } });
+    assert.equal(prevented, true, 'consume both before and after the reveal threshold');
+  }
+  f.document.dispatch('touchend');
+  list.scrollTop = 100;
+  f.document.dispatch('touchstart', touch(list, 500));
+  let prevented = false;
+  f.document.dispatch('touchmove', { ...touch(list, 400), preventDefault() { prevented = true; } });
+  assert.equal(prevented, false, 'expanded camera list must retain native momentum scrolling');
+});
+
+test('scroll follows intermediate positions each frame without a delayed fit or zoom', () => {
+  const f = appFixture(), list = f.get('#cameraList');
+  f.window.innerHeight = 700;
+  list.getBoundingClientRect = () => ({ top: 200, bottom: 900, width: 390 });
+  const cameras = [{ id: 'a', lat: 48, lon: -122 }, { id: 'b', lat: 50, lon: -120 }];
+  const cards = cameras.map((camera, i) => {
+    const card = element(); card.dataset.id = camera.id;
+    card.getBoundingClientRect = () => ({ top: 200 + i * 220 - list.scrollTop, height: 200 });
+    return card;
+  });
+  list.querySelectorAll = () => cards;
+  list.querySelector = () => null;
+  f.app.tracking(cameras);
+  f.app.reveal();
+  assert.deepEqual(f.follows[0], ['begin', 48, -122]);
+  for (const offset of [55, 110, 165]) {
+    list.scrollTop = offset; list.dispatch('scroll'); f.flushFrames();
+  }
+  assert.deepEqual(f.follows.slice(1), [
+    ['follow', 48.5, -121.5], ['follow', 49, -121], ['follow', 49.5, -120.5],
+  ]);
+  assert.equal(f.fits.length, 0);
+  assert.equal(f.moves.length, 0);
+  assert.equal(f.timers.length, 0, 'no queued focus or reveal animations may fire after scrolling');
+  f.app.gesture();
+  list.scrollTop = 200; list.dispatch('scroll'); f.flushFrames();
+  assert.equal(f.follows.length, 4, 'a direct map gesture takes control from list momentum');
+  f.document.dispatch('touchstart', touch(list, 500));
+  list.dispatch('scroll'); f.flushFrames();
+  assert.equal(f.follows.length, 5, 'a new list gesture can resume following');
+});
+
+test('collapsing and reopening the sheet keeps the current camera-list position', () => {
+  const f = appFixture(), list = f.get('#cameraList');
+  f.app.reveal(); list.scrollTop = 430;
+  f.app.collapse();
+  assert.equal(list.scrollTop, 430);
+  f.app.reveal();
+  assert.equal(list.scrollTop, 430);
+});
+
+test('opening an incident keeps the sheet state and map height consistent for the next camera swipe', () => {
+  const f = appFixture();
+  f.app.reveal();
+  f.app.navigateIncident(49, -120, 14);
+  assert.equal(f.get('#sheet').classList.contains('peeking'), true);
+  assert.equal(f.get('#mapContainer').style.height, '');
+  assert.deepEqual(f.moves[0], [49, -120, 14]);
+  f.app.reveal();
   assert.equal(f.get('#sheet').classList.contains('revealed'), true);
 });
 

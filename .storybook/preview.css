@@ -1,0 +1,16 @@
+/* Only the workshop frame; component styles come from production CSS. */
+html, body, #storybook-root { height: auto; min-height: 100%; overflow: auto; }
+.story-frame { padding: 24px 12px; }
+.story-frame h2 { font-size: 16px; margin-bottom: 12px; }
+.story-frame p { color: var(--text-secondary); font-size: 13px; margin: 12px 0; }
+.story-status { position: relative; margin: 0 auto; }
+.story-status .update-banner { position: relative; top: 0; transform: none; }
+.story-status button:disabled { opacity: 0.65; }
+.story-switch { padding: 8px 14px; background: var(--surface-raised); border: 1px solid var(--border); border-radius: 8px; }
+.story-map { height: 520px; max-width: 900px; margin: 0 auto; }
+.story-browse { display:flex;flex-direction:column;height:700px;max-height:90vh;max-width:420px;margin:auto;border:1px solid var(--border);overflow:hidden; }
+.story-follow-map { height:200px;flex-shrink:0; }
+.story-follow-list { min-height:0;padding-top:12px; }
+.story-follow-output { padding:8px 12px;font-size:12px;flex-shrink:0;background:var(--surface-raised); }
+.story-camera-placeholder { display:grid;place-items:center;aspect-ratio:16/9;background:var(--skeleton-base);font:600 20px var(--font); }
+.story-follow-list p { padding:4px 12px; }

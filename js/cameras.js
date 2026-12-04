@@ -741,6 +741,7 @@ const Cameras = (() => {
     normalizeArcGIS,
     normalizeCA,
     pointToPolylineDistance,
+    routePosition,
     downsamplePolyline,
     filterByCorridor,
     sortByRoute,

@@ -167,15 +167,37 @@ Open `ios/TripCams/TripCams.xcodeproj` in Xcode to build and run.
 - **Vanilla JavaScript** — no frameworks, no bundler, no build step (web)
 - **SwiftUI** + **MapKit** — native iOS app
 - **Leaflet** + **Leaflet.MarkerCluster** — interactive mapping (web)
-- **Esri map tiles** — quiet light/dark gray maps with separate city/town labels, and a hybrid city/road overlay for satellite imagery; visible tiles are cached for poor service
+- **OpenFreeMap vector tiles + Protomaps Canvas renderer** — quiet light/dark maps, with every place/road label drawn locally using the app's font; base and above-weather labels share one decoded-tile cache. Esri supplies satellite imagery. Visited map tiles are cached for poor service.
 - **OSRM** — road geometry for route computation and corridor filtering
 - **Photon/Komoot** — geocoding for custom origin/destination search
 - **Service Worker** — tiered caching for API responses, images, map tiles (web)
 - **GitHub Pages** — automatic deployment via GitHub Actions
 
-Map-provider maintenance: Esri has scheduled these legacy raster services for
-[retirement in 2028–2029](https://www.esri.com/arcgis-blog/products/arcgis-living-atlas/announcements/sunsetting-legacy-basemaps).
-Replace the hybrid overlay before March 2028 and light/dark canvas services before December 2029.
+The vector renderer is vendored (Protomaps Leaflet 5.1.0, BSD-3-Clause) and uses
+Canvas, without WebGL, remote glyphs, or sprite downloads. This existing Leaflet
+app uses its [maintenance-mode integration](https://docs.protomaps.com/pmtiles/leaflet).
+[OpenFreeMap](https://openfreemap.org/quick_start/) requires no API key. Its dataset
+metadata refreshes at most daily with a 1.8-second deadline and a saved-source
+fallback; each session keeps one dataset URL so cached base tiles and labels
+stay consistent offline.
+
+### Component workshop
+
+```sh
+npm ci
+npm run storybook         # http://localhost:6006
+npm run build-storybook   # validates the static workshop; also checked in CI
+npm test
+```
+
+Storybook uses the production CSS, status renderer and vector map renderer.
+It covers all status messages, narrow screens, status transitions, light/dark/
+satellite map labels, and camera-list following. The All States story checks
+that every status bar is 56px tall without horizontal overflow. Use the width
+control to check other screen sizes. The camera browsing story uses placeholder
+images for repeatable scrolling; map previews fetch live public tiles.
+Storybook is a development tool and is not included in the production app.
+The website still serves static files without a build step.
 
 ## Deployment
 

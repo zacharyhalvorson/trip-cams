@@ -30,6 +30,10 @@ jobs:
       - name: Check route coverage and browser regressions
         run: |
           node --test tests/*.test.js
+      - name: Validate component workshop
+        run: |
+          npm ci --ignore-scripts --no-fund --no-audit
+          npm run build-storybook
       - uses: actions/configure-pages@v4
       - name: Stage website files
         run: |

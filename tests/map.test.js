@@ -55,8 +55,24 @@ test('map snapshots restore only the same route and validate the saved viewport'
   assert.equal(f.api.setViewKey('broken', true), false);
 });
 
+test('camera following preserves the chosen zoom and applies scroll frames without queued animations', () => {
+  const f = fixture(), pans = [];
+  const map = f.api.getMap();
+  map.stop = () => {};
+  map.invalidateSize = () => {};
+  map.panTo = (point, options) => pans.push({ point, options });
+  f.api.beginScrollTracking(48, -122);
+  assert.equal(f.views[0].zoom, 12, 'retain a user zoom more detailed than the initial browsing zoom');
+  f.api.followScrollPosition(48.2, -121.8);
+  f.api.followScrollPosition(48.3, -121.7);
+  assert.equal(f.views.length, 1, 'scroll frames never trigger another zoom');
+  assert.equal(pans.length, 2);
+  assert.equal(pans[0].options.animate, false);
+  assert.equal(pans[1].point[0], 48.3);
+});
+
 function basemapFixture(dark = false) {
-  const f = fixture(), tiles = [], active = new Set(), panes = new Map();
+  const f = fixture(), appearances = [], active = new Set(), panes = new Map();
   let appearanceChanged, fits = 0;
   const theme = { matches: dark, addEventListener: (name, fn) => { appearanceChanged = fn; } };
   const map = {
@@ -65,12 +81,9 @@ function basemapFixture(dark = false) {
     on() {}, fitBounds() { fits++; },
   };
   f.ctx.window = { matchMedia: () => theme, addEventListener() {} };
+  f.ctx.TripBasemap = { create: () => ({ setAppearance: (...args) => appearances.push(args) }) };
   Object.assign(f.ctx.L, {
     map: () => map,
-    tileLayer(url, options) {
-      const layer = { url, options, setUrl(value) { this.url = value; }, addTo(target) { target.addLayer(this); return this; } };
-      tiles.push(layer); return layer;
-    },
     markerClusterGroup: () => ({}),
     control: {
       zoom: () => ({ addTo() {} }),
@@ -78,42 +91,26 @@ function basemapFixture(dark = false) {
     },
   });
   f.api.init();
-  return { ...f, tiles, active, panes, fits: () => fits,
+  return { ...f, appearances, active, panes, fits: () => fits,
     appearance(value) { theme.matches = value; appearanceChanged({ matches: value }); } };
 }
 
-test('standard map pairs a quiet gray canvas with visible place labels', () => {
+test('standard map initializes the app-font vector basemap', () => {
   const f = basemapFixture();
-  assert.match(f.tiles[0].url, /World_Light_Gray_Base/);
-  assert.match(f.tiles[1].url, /World_Light_Gray_Reference/);
-  assert.equal(f.tiles[0].options.maxNativeZoom, 16);
-  assert.equal(f.tiles[1].options.maxNativeZoom, 16);
-  assert.equal(f.active.has(f.tiles[1]), true);
-  assert.equal(f.tiles[0].options.updateWhenZooming, false);
+  assert.deepEqual(f.appearances, [[false, false]]);
 });
 
 test('dark and satellite maps keep the right readable labels through appearance changes', () => {
-  const f = basemapFixture(true), [base, labels] = f.tiles;
-  assert.match(labels.url, /World_Dark_Gray_Reference/);
-  assert.equal(f.active.has(labels), true);
-  assert.equal(labels.options.maxNativeZoom, 16);
+  const f = basemapFixture(true);
+  assert.deepEqual(f.appearances.at(-1), [true, false]);
   f.api.toggleSatellite();
-  assert.match(base.url, /World_Imagery/);
-  assert.match(labels.url, /World_Hybrid_Overlay/);
-  assert.equal(labels.options.maxNativeZoom, 18);
-  assert.match(base.options.attribution, /Maxar/);
+  assert.deepEqual(f.appearances.at(-1), [true, true]);
   f.appearance(false);
-  assert.match(base.url, /World_Imagery/, 'appearance changes must not replace the satellite view');
+  assert.deepEqual(f.appearances.at(-1), [true, true], 'appearance changes must not replace the satellite view');
   f.api.toggleSatellite();
-  assert.match(base.url, /World_Light_Gray_Base/);
-  assert.match(labels.url, /World_Light_Gray_Reference/);
-  assert.equal(f.active.has(labels), true);
-  assert.match(base.options.attribution, /OSM/);
+  assert.deepEqual(f.appearances.at(-1), [false, false]);
   f.appearance(true);
-  assert.match(base.url, /World_Dark_Gray_Base/);
-  assert.match(labels.url, /World_Dark_Gray_Reference/);
-  assert.equal(f.active.has(labels), true);
-  assert.equal(f.tiles.length, 2, 'reuse one label layer instead of accumulating layers');
+  assert.deepEqual(f.appearances.at(-1), [true, false]);
   assert.equal(f.fits(), 1, 'style changes must preserve the map viewport');
 });
 
@@ -122,5 +119,4 @@ test('place labels stay above precipitation and below camera markers in every st
   const pane = f.panes.get('mapLabels');
   assert.ok(Number(pane.style.zIndex) > 450 && Number(pane.style.zIndex) < 600);
   assert.equal(pane.style.pointerEvents, 'none');
-  assert.equal(f.tiles[1].options.interactive, false);
 });

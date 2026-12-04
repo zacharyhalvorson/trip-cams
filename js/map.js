@@ -11,41 +11,17 @@ const TripMap = (() => {
   let activeMarkerId = null;
   let _viewportCallback = null;
   let _lastProgrammaticMove = 0;
-  let tileLayer = null;
-  let labelLayer = null;
+  let basemap = null;
   let isSatellite = false;
   let routeGeneration = 0;
   let viewKey = null;
-
-  // Neutral canvas keeps the route prominent. Its companion reference layer
-  // supplies city/town names and stays readable above weather overlays.
-  const TILE_LIGHT = 'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}';
-  const LABEL_LIGHT = 'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Reference/MapServer/tile/{z}/{y}/{x}';
-  const TILE_DARK = 'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}';
-  const LABEL_DARK = 'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}';
-  const TILE_SATELLITE = 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}';
-  const LABEL_SATELLITE = 'https://who.maptiles.arcgis.com/arcgis/rest/services/World_Hybrid_Overlay/MapServer/tile/{z}/{y}/{x}';
-  const TILE_ATTR = '&copy; <a href="https://www.esri.com/">Esri</a>, HERE, Garmin, &copy; <a href="https://www.openstreetmap.org/copyright">OSM</a> contributors';
-  const TILE_SAT_ATTR = '&copy; Esri &mdash; Source: Esri, Maxar, Earthstar Geographics';
 
   function isDarkMode() {
     return window.matchMedia('(prefers-color-scheme: dark)').matches;
   }
 
   function syncBasemap() {
-    const dark = isDarkMode();
-    const attribution = isSatellite ? TILE_SAT_ATTR : TILE_ATTR;
-    if (tileLayer.options.attribution !== attribution) {
-      map.attributionControl?.removeAttribution(tileLayer.options.attribution);
-      tileLayer.options.attribution = attribution;
-      map.attributionControl?.addAttribution(attribution);
-    }
-    tileLayer.options.maxNativeZoom = isSatellite ? 18 : 16;
-    tileLayer.setUrl(isSatellite ? TILE_SATELLITE : dark ? TILE_DARK : TILE_LIGHT);
-    const labels = isSatellite ? LABEL_SATELLITE : dark ? LABEL_DARK : LABEL_LIGHT;
-    labelLayer.options.maxNativeZoom = isSatellite ? 18 : 16;
-    labelLayer.setUrl(labels);
-    if (!map.hasLayer(labelLayer)) labelLayer.addTo(map);
+    basemap.setAppearance(isDarkMode(), isSatellite);
   }
 
   function init() {
@@ -54,24 +30,11 @@ const TripMap = (() => {
       attributionControl: false,
     });
 
-    tileLayer = L.tileLayer(isDarkMode() ? TILE_DARK : TILE_LIGHT, {
-      attribution: TILE_ATTR,
-      maxZoom: 18,
-      maxNativeZoom: 16,
-      updateWhenIdle: true,
-      updateWhenZooming: false,
-      keepBuffer: 1,
-    }).addTo(map);
-
     // Keep names readable above precipitation/coverage, below camera markers.
     const labels = map.createPane('mapLabels');
     labels.style.zIndex = '550';
     labels.style.pointerEvents = 'none';
-    labelLayer = L.tileLayer(isDarkMode() ? LABEL_DARK : LABEL_LIGHT, {
-      pane: 'mapLabels', attribution: TILE_ATTR, maxZoom: 18, maxNativeZoom: 16,
-      updateWhenIdle: true, updateWhenZooming: false, keepBuffer: 1,
-      interactive: false,
-    });
+    basemap = TripBasemap.create(map, { pane: 'mapLabels' });
     syncBasemap();
 
     // Switch tiles when color scheme changes
@@ -102,6 +65,14 @@ const TripMap = (() => {
     map.addLayer(markerCluster);
     map.on('moveend', saveView);
     window.addEventListener('pagehide', saveView);
+    // Keep the geographic center steady throughout the sheet's height
+    // transition, rather than correcting it once after the map has resized.
+    if ('ResizeObserver' in window) {
+      new ResizeObserver(() => {
+        _markProgrammatic();
+        map.invalidateSize({ animate: false, pan: true, debounceMoveend: true });
+      }).observe(map.getContainer());
+    }
 
     // Default view: Calgary to Seattle extent
     _markProgrammatic();
@@ -379,6 +350,21 @@ const TripMap = (() => {
     map.panTo([lat, lon], { animate: true, duration: 0.3 });
   }
 
+  function beginScrollTracking(lat, lon) {
+    cancelPendingMoves();
+    _markProgrammatic();
+    map.stop();
+    map.invalidateSize({ animate: false, pan: true });
+    // One initial zoom, with no fly-out arc or delayed zoom competing with
+    // subsequent scroll frames. User zoom is retained during actual browsing.
+    map.setView([lat, lon], Math.max(map.getZoom(), 10), { animate: false });
+  }
+
+  function followScrollPosition(lat, lon) {
+    _markProgrammatic();
+    map.panTo([lat, lon], { animate: false });
+  }
+
   // Highlight a marker visually (CSS class only) without calling
   // zoomToShowLayer, which would change zoom during scroll tracking.
   function highlightMarkerVisual(camId) {
@@ -448,9 +434,7 @@ const TripMap = (() => {
   }
 
   function invalidateSize() {
-    if (map) {
-      setTimeout(() => map.invalidateSize(), 100);
-    }
+    if (map) map.invalidateSize({ animate: false, pan: true, debounceMoveend: true });
   }
 
   function toggleSatellite() {
@@ -503,6 +487,8 @@ const TripMap = (() => {
     zoomToVisible,
     panTo,
     smoothPanTo,
+    beginScrollTracking,
+    followScrollPosition,
     showUserLocation,
     invalidateSize,
     onViewportChange,

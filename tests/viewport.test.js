@@ -5,7 +5,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 function fixture() {
-  const events = new Map(), values = new Map();
+  const events = new Map(), values = new Map(), scrolls = [];
   let height = 754, portrait = true;
   const standalone = { matches: false, addEventListener: (name, callback) => events.set('mode', callback) };
   const context = vm.createContext({
@@ -17,13 +17,15 @@ function fixture() {
       documentElement: { style: { setProperty: (key, value) => values.set(key, value) } },
     },
     window: {
+      history: { scrollRestoration: 'auto' },
+      scrollTo: (...args) => scrolls.push(args),
       screen: { width: 402, height: 874 },
       matchMedia: query => query.includes('standalone') ? standalone : { matches: portrait },
       addEventListener: (name, callback) => events.set(name, callback),
     },
   });
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../js/viewport.js'), 'utf8') + '\nthis.viewport = TripViewport;', context);
-  return { api: context.viewport, context, values, events, standalone,
+  return { api: context.viewport, context, values, events, standalone, scrolls,
     landscape() { portrait = false; height = 360; } };
 }
 
@@ -43,6 +45,15 @@ test('Home Screen mode clears browser underlap and retains native safe areas', (
   assert.equal(f.values.get('--display-underlap'), '0px');
   f.standalone.matches = false; f.context.navigator.standalone = true; f.events.get('pageshow')();
   assert.equal(f.values.get('--display-underlap'), '0px');
+});
+
+test('Safari returns to an anchored app surface instead of restoring an old document offset', () => {
+  const f = fixture(); f.api.init();
+  assert.equal(f.context.window.history.scrollRestoration, 'manual');
+  assert.deepEqual(f.scrolls, [[0, 0]]);
+  f.events.get('pageshow')();
+  assert.deepEqual(f.scrolls, [[0, 0], [0, 0]]);
+  assert.equal(f.values.get('--display-underlap'), '120px', 'root restoration must retain bottom-edge painting');
 });
 
 test('rotation handles iOS screen dimensions that remain in portrait order', () => {

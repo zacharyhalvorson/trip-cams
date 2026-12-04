@@ -45,6 +45,7 @@
   --display-underlap: 0px;
   --expanded-map-height: 20vh;
   --header-height: calc(80px + var(--safe-top));
+  --status-bar-height: 56px;
 
   /* Animation */
   --spring: cubic-bezier(0.25, 1, 0.5, 1);
@@ -98,7 +99,8 @@
 html {
   -webkit-text-size-adjust: 100%;
   -webkit-tap-highlight-color: transparent;
-  scroll-behavior: smooth;
+  scroll-behavior: auto;
+  overflow-anchor: none;
   touch-action: pan-x pan-y;
   height: 100%;
   background: var(--navy);
@@ -850,6 +852,7 @@ button {
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
   overscroll-behavior: contain;
+  overflow-anchor: none;
   padding: 0 12px;
   padding-bottom: calc(var(--safe-bottom) + 20px);
   scrollbar-width: none;
@@ -1510,7 +1513,8 @@ button {
   align-items: center;
   justify-content: center;
   gap: 12px;
-  padding: 10px 16px;
+  height: var(--status-bar-height);
+  padding: 0 16px;
   background: var(--green);
   color: #fff;
   font-size: 14px;
@@ -1526,11 +1530,17 @@ button {
 
 .update-banner-text {
   min-width: 0;
-  line-height: 1.35;
+  line-height: 20px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .update-banner-btn {
-  padding: 5px 16px;
+  flex-shrink: 0;
+  height: 32px;
+  padding: 0 16px;
+  line-height: 20px;
   background: rgba(255, 255, 255, 0.2);
   color: #fff;
   border: 1.5px solid rgba(255, 255, 255, 0.5);

@@ -45,6 +45,7 @@ const App = (() => {
   let sheetRevealedAt = 0;   // timestamp when sheet was last revealed (for grace period)
   let _mapInitiatedScroll = false; // true when map viewport change is scrolling the list
   let _mapGestureVersion = 0;
+  let _listGestureVersion = 0;
   let _geocodeGeneration = 0;
   let _userHasInteractedWithMap = false; // true after first user pan/zoom on the map
   let _focusedCameraId = null; // the camera card currently centered in the list
@@ -1269,6 +1270,7 @@ const App = (() => {
       nextBtn.style.display = page === cams.length - 1 ? 'none' : '';
       // Update card's primary data-id for map sync
       card.dataset.id = cams[page].id;
+      _invalidateScrollMeasurements?.();
     }
 
     prevBtn.addEventListener('click', (e) => { e.stopPropagation(); goToPage(currentPage - 1); });
@@ -1463,23 +1465,6 @@ const App = (() => {
     setupScrollTracking(filteredCameras);
     prefetchUpcoming(filteredCameras);
 
-    // On wide layout, auto-zoom map to show cameras visible in the list
-    if (isWideLayout() && !_hasZoomedForScroll && !_userHasInteractedWithMap) {
-      requestAnimationFrame(() => {
-        _hasZoomedForScroll = true;
-        const listRect = dom.cameraList.getBoundingClientRect();
-        const visIds = new Set();
-        for (const card of dom.cameraList.querySelectorAll('.camera-card')) {
-          const rect = card.getBoundingClientRect();
-          if (rect.top < listRect.bottom && rect.bottom > listRect.top) {
-            visIds.add(card.dataset.id);
-          }
-        }
-        if (visIds.size > 0) {
-          TripMap.fitToVisible(visIds);
-        }
-      });
-    }
   }
 
   // Time-bucketed cache key: same URL reused within each bucket so SW cache hits.
@@ -1565,6 +1550,10 @@ const App = (() => {
 
   let scrollTrackingObserver = null;
   let _scrollTrackingHandler = null;
+  let _scrollTrackingResizeObserver = null;
+  let _scrollTrackingFrame = null;
+  let _scrollSample = null;
+  let _invalidateScrollMeasurements = null;
   let _hasZoomedForScroll = false;    // true once initial zoom-to-visible is done (one-time)
 
   function isWideLayout() {
@@ -1578,15 +1567,16 @@ const App = (() => {
 
   function setupScrollTracking(cameras) {
     if (scrollTrackingObserver) scrollTrackingObserver.disconnect();
+    _scrollTrackingResizeObserver?.disconnect();
+    if (_scrollTrackingFrame) cancelAnimationFrame(_scrollTrackingFrame);
+    _scrollTrackingFrame = null;
     if (_scrollTrackingHandler) {
       dom.cameraList.removeEventListener('scroll', _scrollTrackingHandler);
       _scrollTrackingHandler = null;
     }
-    if (!('IntersectionObserver' in window)) return;
-
     const visibleIds = new Set();
 
-    scrollTrackingObserver = new IntersectionObserver((entries) => {
+    if ('IntersectionObserver' in window) scrollTrackingObserver = new IntersectionObserver((entries) => {
       for (const entry of entries) {
         const id = entry.target.dataset.id;
         if (entry.isIntersecting) {
@@ -1603,106 +1593,76 @@ const App = (() => {
     });
 
     const cards = dom.cameraList.querySelectorAll('.camera-card');
-    cards.forEach(card => scrollTrackingObserver.observe(card));
-
-    // Focused camera tracking: find the card closest to center and sync map.
-    // On very first scroll, smoothly fly to fit visible cameras.
-    // After that, only ever pan.
-    let focusDebounce = null;
-    _scrollTrackingHandler = () => {
-      if (_mapInitiatedScroll) return;
-      if (!isWideLayout() && !sheetRevealed) return;
-
-      if (!_hasZoomedForScroll) {
-        _hasZoomedForScroll = true;
-        // One-time: instantly zoom to fit cameras visible in the list
-        const listRect = dom.cameraList.getBoundingClientRect();
-        const visIds = new Set();
-        for (const card of dom.cameraList.querySelectorAll('.camera-card')) {
+    cards.forEach(card => scrollTrackingObserver?.observe(card));
+    const byId = new Map(cameras.map(camera => [camera.id, camera]));
+    const follow = TripScrollFollow.create(currentRouteGeometry || currentWaypoints, Cameras.routePosition, Cameras.haversine);
+    let measurements = null, measuredWidth = 0;
+    _invalidateScrollMeasurements = () => { measurements = null; };
+    if ('ResizeObserver' in window) {
+      _scrollTrackingResizeObserver = new ResizeObserver(() => { measurements = null; });
+      _scrollTrackingResizeObserver.observe(dom.cameraList);
+      cards.forEach(card => _scrollTrackingResizeObserver.observe(card));
+    }
+    _scrollSample = () => {
+      const list = dom.cameraList, bounds = list.getBoundingClientRect();
+      const visibleHeight = Math.max(0, Math.min(bounds.bottom, window.innerHeight) - bounds.top);
+      if (!measurements || measuredWidth !== bounds.width) {
+        const layoutTop = element => {
+          let top = 0;
+          for (let node = element; node; node = node.offsetParent) top += node.offsetTop;
+          return top;
+        };
+        const origin = layoutTop(list);
+        measurements = [...cards].filter(card => byId.has(card.dataset.id)).map(card => {
           const rect = card.getBoundingClientRect();
-          if (rect.top < listRect.bottom && rect.bottom > listRect.top) {
-            visIds.add(card.dataset.id);
-          }
-        }
-        if (visIds.size > 0) {
-          TripMap.fitToVisible(visIds);
-        }
+          // offset geometry is unaffected by the card's pressed-state scale.
+          const center = Number.isFinite(card.offsetTop) ? layoutTop(card) - origin + card.offsetHeight / 2
+            : rect.top - bounds.top + list.scrollTop + rect.height / 2;
+          return { center,
+            camera: byId.get(card.dataset.id), card };
+        });
+        measuredWidth = bounds.width;
       }
+      const focusLine = Math.min(160, visibleHeight / 2, measurements[0]?.center || 160);
+      const result = follow.sample(measurements, list.scrollTop + focusLine);
+      return result && { ...result, card: measurements.find(item => item.camera.id === result.camera.id)?.card };
+    };
 
-      // Update top camera marker immediately for responsiveness
-      updateTopCamera();
-
-      clearTimeout(focusDebounce);
+    // One frame per scroll, including native momentum. No delayed fit/fly or
+    // debounce that waits until scrolling stops and then jumps to another card.
+    _scrollTrackingHandler = () => {
+      if (_mapInitiatedScroll || _listGestureVersion !== _mapGestureVersion) return;
+      if (!isWideLayout() && !sheetRevealed) return;
+      if (_scrollTrackingFrame) return;
       const gesture = _mapGestureVersion;
-      focusDebounce = setTimeout(() => {
-        if (gesture !== _mapGestureVersion) return;
+      _scrollTrackingFrame = requestAnimationFrame(() => {
+        _scrollTrackingFrame = null;
+        if (gesture !== _mapGestureVersion || _mapInitiatedScroll) return;
         updateFocusedCamera();
-      }, 150);
+      });
     };
     dom.cameraList.addEventListener('scroll', _scrollTrackingHandler, { passive: true });
   }
 
-  // Find the card at the top of the visible scroll area and focus its marker.
-  function updateTopCamera() {
-    const listRect = dom.cameraList.getBoundingClientRect();
-    const topEdge = listRect.top;
-    const cards = dom.cameraList.querySelectorAll('.camera-card');
-
-    let topCard = null;
-    for (const card of cards) {
-      const rect = card.getBoundingClientRect();
-      // First card whose bottom is below the list top (i.e. it's visible)
-      if (rect.bottom > topEdge + 10) {
-        topCard = card;
-        break;
-      }
-    }
-
-    if (!topCard) return;
-    const camId = topCard.dataset.id;
-    if (camId === _topCameraId) return;
-    _topCameraId = camId;
-
-  }
-
-  function updateFocusedCamera() {
+  function updateFocusedCamera(initial = false) {
     if (_mapInitiatedScroll) return;
     // Only auto-pan on wide layout, or narrow with sheet expanded
     if (!isWideLayout() && !sheetRevealed) return;
 
-    const listRect = dom.cameraList.getBoundingClientRect();
-    const centerY = listRect.top + listRect.height / 2;
-    const cards = dom.cameraList.querySelectorAll('.camera-card');
-
-    let closestCard = null;
-    let closestDist = Infinity;
-
-    for (const card of cards) {
-      const rect = card.getBoundingClientRect();
-      const cardCenter = rect.top + rect.height / 2;
-      const dist = Math.abs(cardCenter - centerY);
-      if (dist < closestDist) {
-        closestDist = dist;
-        closestCard = card;
-      }
-    }
-
-    if (!closestCard) return;
-    const camId = closestCard.dataset.id;
-    if (camId === _focusedCameraId) return;
-
-    // Update focused state
-    const prevFocused = dom.cameraList.querySelector('.camera-card.focused');
-    if (prevFocused) prevFocused.classList.remove('focused');
-    closestCard.classList.add('focused');
-    _focusedCameraId = camId;
-
-    // Find the camera data and pan map to it (no zoom change)
-    const cam = filteredCameras.find(c => c.id === camId);
-    if (cam) {
+    const result = _scrollSample?.();
+    if (!result) return;
+    const camId = result.camera.id;
+    if (camId !== _focusedCameraId) {
+      dom.cameraList.querySelector('.camera-card.focused')?.classList.remove('focused');
+      result.card?.classList.add('focused');
+      _focusedCameraId = camId;
+      _topCameraId = camId;
       TripMap.highlightMarkerVisual(camId);
-      TripMap.smoothPanTo(cam.lat, cam.lon);
     }
+    if (initial || !_hasZoomedForScroll) {
+      _hasZoomedForScroll = true;
+      TripMap.beginScrollTracking(result.lat, result.lon);
+    } else TripMap.followScrollPosition(result.lat, result.lon);
   }
 
   // ── Map Interactions ─────────────────────────────────────────
@@ -1803,49 +1763,10 @@ const App = (() => {
     dom.sheet.classList.remove('peeking');
     dom.sheet.classList.add('revealed');
     document.body.classList.add('sheet-expanded');
-    dom.cameraList.scrollTop = 0;
     dom.cameraList.style.overflowY = '';
     TripMap.invalidateSize();
-    const gesture = _mapGestureVersion;
-    const generation = _routeGeneration;
-    // After sheet transition completes, animate map to show the first visible cameras
-    setTimeout(() => {
-      if (!sheetRevealed || gesture !== _mapGestureVersion || generation !== _routeGeneration) return;
-      TripMap.invalidateSize();
-      requestAnimationFrame(() => {
-        // Find the top camera card visible in the list
-        const listRect = dom.cameraList.getBoundingClientRect();
-        const cards = dom.cameraList.querySelectorAll('.camera-card');
-        let topCamId = null;
-        for (const card of cards) {
-          const rect = card.getBoundingClientRect();
-          if (rect.bottom > listRect.top + 10) {
-            topCamId = card.dataset.id;
-            break;
-          }
-        }
-        // Pan & zoom to the focused camera's position on the route
-        if (topCamId) {
-          const cam = filteredCameras.find(c => c.id === topCamId);
-          if (cam) {
-            TripMap.panTo(cam.lat, cam.lon, 10);
-            TripMap.highlightMarkerVisual(topCamId);
-          }
-        } else {
-          // Fallback: fit to all visible cameras
-          const visibleIds = new Set();
-          for (const card of cards) {
-            const rect = card.getBoundingClientRect();
-            if (rect.top < listRect.bottom && rect.bottom > listRect.top) {
-              visibleIds.add(card.dataset.id);
-            }
-          }
-          if (visibleIds.size > 0) {
-            TripMap.fitToVisible(visibleIds);
-          }
-        }
-      });
-    }, 350);
+    TripMap.cancelPendingMoves();
+    updateFocusedCamera(true);
   }
 
   function _collapseSheetDOM() {
@@ -1855,7 +1776,6 @@ const App = (() => {
     dom.sheet.classList.add('peeking');
     document.body.classList.remove('sheet-expanded');
     dom.cameraList.style.overflowY = 'hidden';
-    dom.cameraList.scrollTop = 0;
     TripMap.invalidateSize();
   }
 
@@ -1863,7 +1783,7 @@ const App = (() => {
   function resetToOverview() {
     _hasZoomedForScroll = false;
     if (!isWideLayout() && sheetRevealed) _collapseSheetDOM();
-    else dom.cameraList.scrollTop = 0;
+    dom.cameraList.scrollTop = 0;
   }
 
   function collapseSheet() {
@@ -1899,12 +1819,22 @@ const App = (() => {
     let touchOnHandle = false;
     let touchOnList = false;
     let singleTouchGesture = false;
+    let sheetOwnsGesture = false;
+
+    function beginListGesture() {
+      _listGestureVersion = _mapGestureVersion;
+      _mapInitiatedScroll = false;
+      TripMap.cancelPendingMoves();
+    }
+    list.addEventListener('pointerdown', beginListGesture, { passive: true });
 
     document.addEventListener('touchstart', (e) => {
+      if (list.contains(e.target) && e.touches.length === 1) beginListGesture();
       if (isWideLayout()) return;
       singleTouchGesture = e.touches.length === 1;
       touchOnList = list.contains(e.target);
       touchOnHandle = dom.sheetHandle.contains(e.target);
+      sheetOwnsGesture = !sheetRevealed && touchOnList && !touchOnHandle;
       if (!singleTouchGesture || !touchOnList || touchOnHandle) {
         resetPull();
         return;
@@ -1923,10 +1853,19 @@ const App = (() => {
         singleTouchGesture = false;
         resetPull();
       }
-      if (isWideLayout() || triggered || touchOnHandle || !touchOnList || !singleTouchGesture) return;
+      if (isWideLayout() || touchOnHandle || !touchOnList || !singleTouchGesture) return;
 
       const y = e.touches[0].clientY;
       const delta = y - touchStartY; // positive = finger moving down
+      // A reveal/pull gesture belongs to the sheet until the finger lifts.
+      // Letting it reach the document scrolls the whole overscan surface on
+      // iOS, pushing the small map behind the fixed header. Native scrolling
+      // remains enabled for gestures that start inside the expanded list.
+      if (sheetOwnsGesture || (touchStartScrollTop <= 0 && list.scrollTop <= 0 && delta > 0)) {
+        sheetOwnsGesture = true;
+        e.preventDefault?.();
+      }
+      if (triggered) return;
 
       if (!sheetRevealed) {
         // Collapsed: swipe up (finger moves up) reveals the sheet
@@ -1978,7 +1917,7 @@ const App = (() => {
         collapseSheet();
         return;
       }
-    }, { passive: true });
+    }, { passive: false });
 
     document.addEventListener('touchend', () => {
       singleTouchGesture = false;
@@ -2023,6 +1962,7 @@ const App = (() => {
     const WHEEL_IDLE_MS = 200;
 
     document.addEventListener('wheel', (e) => {
+      if (list.contains(e.target) && !e.ctrlKey) beginListGesture();
       // Map zoom (including trackpad pinch) belongs to Leaflet, not the sheet.
       if (isWideLayout() || e.ctrlKey || !list.contains(e.target)) return;
 
@@ -2621,17 +2561,8 @@ const App = (() => {
     const update = !!_waitingSW;
     const visible = !_applyingUpdate && (update ||
       (!!_connectionNotice && _connectionNotice !== _dismissedConnectionNotice));
-    dom.updateBanner.classList.toggle('visible', visible);
-    // Hidden bars must not leave focusable controls behind.
-    dom.updateBtn.hidden = !visible || (!update && _connectionNotice === 'offline');
-    dom.statusDismissBtn.hidden = !visible || update;
-    dom.updateBtn.disabled = !update && _retryingConnection;
-    const message = update ? 'A new version is available'
-      : _connectionNotice === 'offline' ? 'Offline · Using saved data'
-      : _connectionNotice === 'saved' ? 'Using saved camera data'
-      : _connectionNotice === 'unavailable' ? 'Some feeds unavailable' : '';
-    if (dom.statusMessage.textContent !== message) dom.statusMessage.textContent = message;
-    dom.updateBtn.textContent = update ? 'Refresh' : _retryingConnection ? 'Retrying…' : 'Retry';
+    TripStatusBar.render(dom, { visible, update,
+      notice: _connectionNotice, retrying: _retryingConnection });
   }
 
   function _dismissConnectionNotice() {
@@ -2873,12 +2804,8 @@ const App = (() => {
 
   function _navigateToIncident(lat, lon, zoom) {
     if (!lat || !lon) return;
+    if (!isWideLayout() && sheetRevealed) _collapseSheetDOM();
     TripMap.panTo(parseFloat(lat), parseFloat(lon), parseInt(zoom) || 13);
-    if (!isWideLayout()) {
-      document.body.classList.remove('sheet-expanded');
-      dom.sheet.classList.remove('revealed');
-      dom.sheet.classList.add('peeking');
-    }
   }
 
   function _handleIncidentHash() {
