@@ -869,12 +869,21 @@ button {
 /* Let mobile content paint to the display edge, including behind translucent
    browser controls. Keep end-of-list controls reachable when those bars show. */
 @media (max-width: 768px) {
-  body { height:100vh;height:100lvh; }
+  html { overscroll-behavior:none; }
+  body { height:100vh;height:100lvh;overflow:visible;overscroll-behavior:none; }
   .map-container { position:absolute;bottom:0; }
   .sheet { position:absolute; }
   .camera-list {
-    padding-bottom:max(12px, var(--safe-bottom), calc(var(--browser-overlap) + 12px));
-    scroll-padding-bottom:max(12px, var(--safe-bottom), calc(var(--browser-overlap) + 12px));
+    --list-end-clearance:max(12px, var(--safe-bottom), calc(var(--browser-overlap) + 12px));
+    min-height:0;
+    padding-bottom:0;
+    scroll-padding-bottom:var(--list-end-clearance);
+  }
+  .camera-list::after {
+    content:'';
+    display:block;
+    height:var(--list-end-clearance);
+    pointer-events:none;
   }
 }
 
