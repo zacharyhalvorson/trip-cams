@@ -1,7 +1,7 @@
 /* Trip Cams: versioned app shell plus bounded runtime caches. */
-const CACHE_NAME = 'tripcams-v57';
+const CACHE_NAME = 'tripcams-v58';
 const STATIC_ASSETS = [
-  './', 'index.html', 'css/styles.css', 'js/app.js', 'js/api.js',
+  './', 'index.html', 'css/styles.css', 'js/app.js', 'js/viewport.js', 'js/api.js',
   'js/cameras.js', 'js/map.js', 'js/weather.js', 'js/weather-palette.js', 'js/camera-timeline.js', 'data/route.json', 'data/region-bounds.json',
   'data/cameras-ab.json', 'data/cameras-bc.json', 'data/cameras-wa.json',
   'img/placeholder.svg', 'img/icon-192.png', 'img/icon-512.png',

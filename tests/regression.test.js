@@ -58,7 +58,7 @@ function appFixture() {
   const hooks = `return {
     setup() { cacheDom(); initListScrollExpand(); },
     resume: refreshLocationOnResume, center: centerMap, decode: decodeStopFromHash,
-    reveal: revealSheet, collapse: collapseSheet, gesture() { _mapGestureVersion++; },
+    reveal: revealSheet, collapse: collapseSheet, highlight: highlightCard, gesture() { _mapGestureVersion++; },
     load: loadCameras,
     configure(api, cameras, onRender) {
       Object.assign(API, api);
@@ -72,10 +72,27 @@ function appFixture() {
   };`;
   vm.runInContext(source('js/app.js').replace('return { init };', hooks) + '\nthis.app = App;', context);
   context.app.setup();
-  return { app: context.app, document, get, moves, locations, fits, timers };
+  return { app: context.app, document, window: context.window, get, moves, locations, fits, timers };
 }
 
 const touch = (target, y, count = 1) => ({ target, touches: Array.from({ length: count }, () => ({ clientY: y })) });
+
+test('camera focus scrolls only its list and keeps the page behind Safari stationary', () => {
+  const f = appFixture(), list = f.get('#cameraList'), card = element();
+  list.scrollTop = 200;
+  list.getBoundingClientRect = () => ({ top: 230, bottom: 874 });
+  list.scrollTo = options => { list.scrollTop = options.top; };
+  card.scrollIntoView = () => assert.fail('scrollIntoView would also scroll the document');
+  card.getBoundingClientRect = () => ({ top: 800, bottom: 1100, height: 300 });
+  // The visual area ends at 714; content continues behind the toolbar.
+  // Expose this browser metric on the fixture window for the real helper.
+  f.window.innerHeight = 714;
+  f.app.highlight(card);
+  assert.equal(list.scrollTop, 586);
+  card.getBoundingClientRect = () => ({ top: 250, bottom: 550, height: 300 });
+  f.app.highlight(card);
+  assert.equal(list.scrollTop, 586, 'a fully visible camera must not move');
+});
 
 test('map pans and pinches do not reopen the collapsed sheet', () => {
   const f = appFixture();

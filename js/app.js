@@ -208,6 +208,7 @@ const App = (() => {
 
   async function init() {
     cacheDom();
+    TripViewport.init();
     bindEvents();
     registerServiceWorker();
     TripMap.init();
@@ -903,7 +904,19 @@ const App = (() => {
 
   function highlightCard(card) {
     if (!card) return;
-    card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    // Scroll only the camera list. scrollIntoView also moves the document
+    // behind Safari's controls and can shift the entire map/sheet.
+    const list = dom.cameraList;
+    const bounds = list.getBoundingClientRect();
+    const rect = card.getBoundingClientRect();
+    const bottom = Math.min(bounds.bottom, window.innerHeight);
+    let delta = 0;
+    if (rect.top < bounds.top || rect.height > bottom - bounds.top) {
+      delta = rect.top - bounds.top;
+    } else if (rect.bottom > bottom) {
+      delta = rect.bottom - bottom;
+    }
+    if (delta) list.scrollTo({ top: list.scrollTop + delta, behavior: 'smooth' });
     card.classList.add('highlighted');
     setTimeout(() => card.classList.remove('highlighted'), 2000);
   }

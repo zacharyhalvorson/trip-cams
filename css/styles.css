@@ -42,6 +42,7 @@
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
   --browser-overlap: 0px;
+  --display-underlap: 0px;
   --expanded-map-height: 20vh;
   --header-height: calc(80px + var(--safe-top));
 
@@ -872,9 +873,9 @@ button {
   html { overscroll-behavior:none; }
   body { height:100vh;height:100lvh;overflow:visible;overscroll-behavior:none; }
   .map-container { position:absolute;bottom:0; }
-  .sheet { position:absolute; }
+  .sheet { position:absolute;bottom:calc(-1 * var(--display-underlap)); }
   .camera-list {
-    --list-end-clearance:max(12px, var(--safe-bottom), calc(var(--browser-overlap) + 12px));
+    --list-end-clearance:max(12px, var(--safe-bottom), calc(var(--browser-overlap) + var(--display-underlap) + 12px));
     min-height:0;
     padding-bottom:0;
     scroll-padding-bottom:var(--list-end-clearance);
@@ -1507,6 +1508,7 @@ button {
    ============================================================= */
 
 .offline-banner {
+  visibility: hidden;
   position: fixed;
   bottom: 0;
   left: 0;
@@ -1527,6 +1529,7 @@ button {
 }
 
 .offline-banner.visible {
+  visibility: visible;
   transform: translateY(0);
 }
 
@@ -1535,6 +1538,7 @@ button {
    ============================================================= */
 
 .update-banner {
+  visibility: hidden;
   position: fixed;
   top: var(--header-height);
   left: 0;
@@ -1554,6 +1558,7 @@ button {
 }
 
 .update-banner.visible {
+  visibility: visible;
   transform: translateY(0);
 }
 
