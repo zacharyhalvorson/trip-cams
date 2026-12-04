@@ -191,6 +191,9 @@ function reencode(target) {
 const WEATHER_LAYERS = new Map([
   ['Radar_1km_SfcPrecipType', 'SfcPrecipType_Dis'],
   ['Radar-Coverage_SfcPrecipType-Inverted', 'Radar-Coverage_Inv-HatchFill'],
+  ['Radar_1km_RainPrecipRate-Extrapolation', 'Radar-Rain_8colors'],
+  ['RADAR_COVERAGE_RRAI.INV', 'Radar-Coverage_Inv-HatchFill'],
+  ['HRDPS.CONTINENTAL_RT', 'PRECIPPRTMMH'],
 ]);
 function validWeatherTarget(target) {
   if (target.protocol !== 'https:' || target.pathname !== '/geomet' || target.username || target.password || target.port) return false;
@@ -204,8 +207,9 @@ function validWeatherTarget(target) {
   if (![p.get('width'), p.get('height')].every(n => /^\d{1,4}$/.test(n || '') && Number(n) > 0 && Number(n) <= 1024)) return false;
   const bbox = (p.get('bbox') || '').split(',').map(Number);
   if (bbox.length !== 4 || !bbox.every(n => Number.isFinite(n) && Math.abs(n) <= 20037509) || bbox[0] >= bbox[2] || bbox[1] >= bbox[3]) return false;
-  const validTime = value => /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/.test(value || '') && Number.isFinite(Date.parse(value));
-  return validTime(p.get('TIME')) && (!p.has('DIM_REFERENCE_TIME') || validTime(p.get('DIM_REFERENCE_TIME')));
+  const validTime = value => /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(value || '') && Number.isFinite(Date.parse(value));
+  const forecast = ['Radar_1km_RainPrecipRate-Extrapolation', 'HRDPS.CONTINENTAL_RT'].includes(p.get('layers'));
+  return validTime(p.get('TIME')) && (forecast ? validTime(p.get('DIM_REFERENCE_TIME')) : !p.has('DIM_REFERENCE_TIME'));
 }
 
 async function proxy(request, url, origin) {
@@ -241,7 +245,12 @@ async function proxy(request, url, origin) {
         headers: UPSTREAM_HEADERS,
         redirect: 'follow',
         signal: controller.signal,
-        ...(weather ? { cf: { cacheEverything: true, cacheTtlByStatus: { '200-299': 360, '400-599': 0 } } } : {}),
+        // GeoMet reports some image errors as HTTP 200 XML. Share small
+        // capabilities at the edge; the client caches only validated PNGs.
+        ...(weather ? { cf: { cacheEverything: true, cacheTtlByStatus: {
+          '200-299': parsedTarget.searchParams.get('request') === 'GetCapabilities' ? 360 : 0,
+          '400-599': 0,
+        } } } : {}),
       });
       body = request.method === 'HEAD' ? null : await proxyResponse.arrayBuffer();
     } finally { clearTimeout(timer); }
@@ -253,7 +262,10 @@ async function proxy(request, url, origin) {
     if (!headers.has('Content-Type')) {
       headers.set('Content-Type', 'application/json');
     }
-    if (weather) headers.set('Access-Control-Expose-Headers', 'Retry-After');
+    if (weather) {
+      headers.set('Access-Control-Expose-Headers', 'Retry-After');
+      if (parsedTarget.searchParams.get('request') === 'GetMap' && !headers.get('Content-Type')?.startsWith('image/png')) headers.set('Cache-Control', 'no-store');
+    }
 
     return new Response(body, {
       status: proxyResponse.status,

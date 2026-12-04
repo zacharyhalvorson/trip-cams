@@ -220,6 +220,7 @@ const App = (() => {
     // On wide layouts, the expanded view is always active
     function syncLayout() {
       if (isWideLayout()) {
+        dom.mapContainer.style.height = '';
         document.body.classList.add('sheet-expanded');
         dom.sheet.classList.remove('peeking');
         dom.sheet.classList.add('revealed');

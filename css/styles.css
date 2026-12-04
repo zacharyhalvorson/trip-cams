@@ -2137,3 +2137,16 @@ button {
 @media (max-width: 768px) and (max-height: 680px) {
   .sheet.revealed .weather-legend, .sheet.revealed .weather-credit { display: none; }
 }
+.weather-modes { display: flex; gap: 3px; }
+.weather-panel .weather-modes button { padding: 0 7px; font-size: 11px; }
+.weather-modes button[aria-pressed="true"] { background: var(--green); color: white; }
+.weather-range { display: flex; justify-content: space-between; margin: -3px 0 3px 44px; font-size: 9px; color: var(--text-secondary); }
+.weather-stamp { display: block; font-size: 11px; margin-top: 4px; }
+.weather-legend .weather-intensity { width: 60px; height: 8px; border-radius: 4px; }
+.weather-intensity-hour { background: linear-gradient(to right,#9aff9a,#18f923,#008800,#005800,#ed55c1,#7c00a6,#220044); }
+.weather-intensity-model { background: linear-gradient(to right,#1800bd,#007dff,#00eed6,#a2ff59,#ffe900,#ff8500,#ed0000,#990000); }
+@media (max-width: 768px) {
+  .sheet.revealed .weather-legend { display: none; }
+  .sheet.revealed .weather-panel { padding-top: 5px; padding-bottom: 5px; }
+}
+.weather-hail { background: #fff000; }

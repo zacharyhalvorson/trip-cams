@@ -61,8 +61,8 @@ test('invalid service exceptions and oversized images never poison the weather c
 test('weather cache remains bounded and quota failures do not discard successful responses', async () => {
   const cache=storage(),store=new Weather.Store(async()=>png(),cache);
   const signal=new AbortController().signal;
-  for(let i=0;i<25;i++)await store.request('https://weather.test/'+i,signal);
-  await store.queue;assert.equal(cache.entries.size,20);
+  for(let i=0;i<85;i++)await store.request('https://weather.test/'+i,signal);
+  await store.queue;assert.equal(cache.entries.size,80);
   assert.equal(cache.entries.has('https://weather.test/0'),false);
   const failing = new Weather.Store(async()=>png(),{open:async()=>{throw new Error('QuotaExceededError');}});
   assert.ok((await failing.request('https://weather.test/',signal)).data.size);await failing.queue;
@@ -90,7 +90,7 @@ function fixture(fetcher) {
     navigator:{onLine:true},Date:class extends Date {static now(){return now;}},
     setTimeout(fn,ms){const id=++timerID;timers.set(id,{fn,ms});return id;},clearTimeout:id=>timers.delete(id),setInterval(){return ++timerID;},clearInterval(){},
     document:{hidden:false,getElementById:element,addEventListener:(name,fn)=>events[name]=fn},window:{addEventListener:(name,fn)=>events[name]=fn},
-    DOMParser:class {parseFromString(xml){ const value=JSON.parse(xml);const layer=node('Layer','',{},[node('Name',value.layer),node('Dimension',value.times,{name:'time'})]);return {getElementsByTagName:()=>[],getElementsByTagNameNS:()=>[layer]};}},
+    DOMParser:class {parseFromString(xml){ const value=JSON.parse(xml);const layer=node('Layer','',{},[node('Name',value.layer),node('Dimension',value.times,{name:'time'}), ...(value.reference?[node('Dimension','',{name:'reference_time',default:value.reference})]:[])]);return {getElementsByTagName:()=>[],getElementsByTagNameNS:()=>[layer]};}},
     L:{imageOverlay(url,bounds){const handlers={};const layer={url,bounds,removed:false,opacity:0,
       once(name,fn){handlers[name]=fn;return this;},setOpacity(v){this.opacity=v;return this;},addTo(){overlays.push(this);queueMicrotask(()=>handlers.load());return this;},remove(){this.removed=true;}};return layer;}},
   });
@@ -103,7 +103,13 @@ function fixture(fetcher) {
     run(ms){const found=[...timers].find(([,v])=>v.ms===ms);assert.ok(found,'timer '+ms);timers.delete(found[0]);found[1].fn();},
   };
 }
-const metadata = url => new Response(JSON.stringify({layer:new URL(new URL(url).searchParams.get('url') || url).searchParams.get('layer'), times:'2026-12-04T14:00:00Z/2026-12-04T16:54:00Z/PT6M'}));
+const metadata = url => {
+  const layer=new URL(new URL(url).searchParams.get('url') || url).searchParams.get('layer');
+  const model=layer==='HRDPS.CONTINENTAL_RT', hour=layer==='Radar_1km_RainPrecipRate-Extrapolation';
+  return new Response(JSON.stringify({layer,
+    times:model?'2026-12-04T13:00:00Z/2026-12-06T12:00:00Z/PT1H':hour?'2026-12-04T16:54:00Z/2026-12-04T18:06:00Z/PT6M':'2026-12-04T14:00:00Z/2026-12-04T16:54:00Z/PT6M',
+    reference:model?'2026-12-04T12:00:00Z':hour?'2026-12-04T16:54:00Z':null}));
+};
 
 test('radar off makes no requests; toggle on renders only one selected frame; off releases images',async()=>{
   const requests=[];const f=fixture(async url=>{requests.push(url);return url.includes('GetCapabilities')?metadata(url):png();});
@@ -161,6 +167,69 @@ test('animation eviction preserves capabilities needed to reopen cached frames',
   const cache=storage(),store=new Weather.Store(async()=>png(),cache),signal=new AbortController().signal;
   const url='https://weather.test/?request=GetCapabilities&layer=radar';
   await store.save(url,new Response('metadata'));
-  for(let i=0;i<24;i++)await store.request('https://weather.test/?TIME='+i,signal);
-  await store.queue;assert.ok(cache.entries.has(url));assert.equal(cache.entries.size,21);
+  for(let i=0;i<84;i++)await store.request('https://weather.test/?TIME='+i,signal);
+  await store.queue;assert.ok(cache.entries.has(url));assert.equal(cache.entries.size,81);
+});
+
+test('forecast frames are limited to the selected horizon and use their exact model run',()=>{
+  const now=Date.parse('2026-12-04T17:03Z');
+  const ref='2026-12-04T17:00:00Z';
+  const primary={reference:ref,times:Weather.timesFromDimension(ref+'/2026-12-04T18:12:00Z/PT6M')};
+  const frames=Weather.buildFrames('hour',primary,{times:[Date.parse(ref)]},now);
+  assert.equal(frames.length,10);assert.equal(frames[0].time,Date.parse('2026-12-04T17:06Z'));
+  assert.ok(frames.every(f=>f.reference===ref && f.coverageTime===Date.parse(ref)));
+  const area=Weather.viewport(areaMap());
+  const image=new URL(Weather.imageURL(frames[0],area)),coverage=new URL(Weather.imageURL(frames[0],area,true));
+  assert.equal(image.searchParams.get('DIM_REFERENCE_TIME'),ref);
+  assert.equal(coverage.searchParams.get('TIME'),ref);assert.equal(coverage.searchParams.has('DIM_REFERENCE_TIME'),false);
+  assert.notEqual(Weather.imageURL(frames[0],area),Weather.imageURL({...frames[0],reference:'2026-12-04T16:54:00Z'},area));
+  assert.throws(()=>Weather.buildFrames('hour',primary,{times:[]},now),/coverage/);
+  assert.throws(()=>Weather.buildFrames('hour',{...primary,reference:'2026-12-04T15:00Z'},{times:primary.times},now),/Recent/);
+  const model=Weather.buildFrames('model',{reference:'2026-12-04T12:00:00Z',times:Weather.timesFromDimension('2026-12-04T13:00:00Z/2026-12-06T12:00:00Z/PT1H')},null,now);
+  assert.equal(model.length,12);assert.ok(model.every(f=>f.time>=now && f.time<=now+12*3600000));
+  assert.throws(()=>Weather.imageURL(model[0],area,true),/No coverage/);
+});
+
+test('forecast modes change only weather layers, publish honest labels, and Now returns to observed radar',async()=>{
+  const requests=[];const f=fixture(async url=>{requests.push(url);return url.includes('GetCapabilities')?metadata(url):png();});
+  f.click('weatherToggle');await f.flush();
+  f.click('weatherMode-hour');await f.flush();
+  assert.match(f.e('weatherStamp').textContent,/Projected radar/);
+  assert.match(f.e('weatherCredit').textContent,/Experimental/);
+  f.click('weatherMode-model');await f.flush();
+  assert.match(f.e('weatherStamp').textContent,/Model forecast/);
+  assert.match(f.e('weatherStatus').textContent,/Model run/);
+  assert.equal(f.overlays.filter(x=>!x.removed).length,1);
+  const urls=requests.map(url=>new URL(new URL(url).searchParams.get('url')||url));
+  assert.ok(urls.some(u=>u.searchParams.get('layers')==='HRDPS.CONTINENTAL_RT'&&u.searchParams.get('DIM_REFERENCE_TIME')==='2026-12-04T12:00:00Z'));
+  f.click('weatherNow');await f.flush();assert.match(f.e('weatherStamp').textContent,/^Radar/);
+  assert.equal(f.e('weatherMode-radar').attrs['aria-pressed'],'true');f.click('weatherToggle');
+});
+
+test('late forecast requests cannot overwrite a newer selected weather mode',async()=>{
+  const resolvers=[];let delayed=false;
+  const f=fixture(async url=>{if(url.includes('GetCapabilities'))return metadata(url);if(delayed && decodeURIComponent(url).includes('HRDPS.CONTINENTAL_RT'))return new Promise(r=>resolvers.push(r));return png();});
+  f.click('weatherToggle');await f.flush();delayed=true;f.click('weatherMode-model');await f.flush();
+  f.click('weatherMode-hour');await f.flush();assert.match(f.e('weatherStamp').textContent,/Projected radar/);
+  resolvers.forEach(r=>r(png()));await f.flush();assert.match(f.e('weatherStamp').textContent,/Projected radar/);
+  assert.equal(f.overlays.filter(x=>!x.removed).length,2);f.click('weatherToggle');
+});
+
+test('weather deadlines include stalled image bodies and stop both paired requests',async()=>{
+  const f=fixture(async (url,options)=>{
+    if(url.includes('GetCapabilities'))return metadata(url);
+    return {ok:true,status:200,clone:png,blob:()=>new Promise((_,reject)=>options.signal.addEventListener('abort',()=>reject(new DOMException('aborted','AbortError')),{once:true}))};
+  });
+  f.click('weatherToggle');await f.flush();assert.ok([...f.timers.values()].some(t=>t.ms===12000));
+  f.run(12000);await f.flush();assert.match(f.e('weatherStatus').textContent,/unavailable/);
+  assert.equal(f.overlays.length,0);assert.equal(f.urls.size,0);
+  assert.equal([...f.timers.values()].filter(t=>t.ms===12000).length,0);f.click('weatherToggle');
+});
+
+test('weather byte budget evicts large frames even below the image count limit',async()=>{
+  const cache=storage();
+  const store=new Weather.Store(async()=>{const data=new Uint8Array(1000000);data.set([137,80,78,71,13,10,26,10]);return new Response(data,{headers:{'content-type':'image/png'}});},cache);
+  for(let i=0;i<14;i++)await store.request('https://weather.test/?TIME='+i,new AbortController().signal);
+  await store.queue;assert.equal(cache.entries.size,12);
+  assert.equal(cache.entries.has('https://weather.test/?TIME=0'),false);
 });
