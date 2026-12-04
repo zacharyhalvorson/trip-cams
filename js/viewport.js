@@ -19,7 +19,12 @@ const TripViewport = (() => {
     // The document is an app surface. Only its inner lists should restore a
     // scroll position; Safari can otherwise restore an old overscan offset.
     if (window.history && 'scrollRestoration' in window.history) window.history.scrollRestoration = 'manual';
-    window.scrollTo?.(0, 0);
+    function anchorPage() {
+      // Even a no-op scrollTo can make Safari recompute its toolbar viewport
+      // and clip content behind the controls. Correct only an actual offset.
+      if (window.scrollY) window.scrollTo?.(0, 0);
+    }
+    anchorPage();
     function sync() {
       // screen dimensions stay in portrait order on some iOS versions.
       const portrait = window.matchMedia('(orientation: portrait)').matches;
@@ -37,7 +42,7 @@ const TripViewport = (() => {
     }
     sync();
     window.addEventListener('resize', sync, { passive: true });
-    window.addEventListener('pageshow', () => { window.scrollTo?.(0, 0); sync(); });
+    window.addEventListener('pageshow', () => { anchorPage(); sync(); });
     standalone.addEventListener('change', sync);
   }
 

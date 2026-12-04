@@ -48,12 +48,18 @@ test('Home Screen mode clears browser underlap and retains native safe areas', (
 });
 
 test('Safari returns to an anchored app surface instead of restoring an old document offset', () => {
-  const f = fixture(); f.api.init();
+  const f = fixture(); f.context.window.scrollY = 80; f.api.init();
   assert.equal(f.context.window.history.scrollRestoration, 'manual');
   assert.deepEqual(f.scrolls, [[0, 0]]);
   f.events.get('pageshow')();
   assert.deepEqual(f.scrolls, [[0, 0], [0, 0]]);
   assert.equal(f.values.get('--display-underlap'), '120px', 'root restoration must retain bottom-edge painting');
+});
+
+test('an already anchored Safari page does not receive a redundant native scroll command', () => {
+  const f = fixture(); f.context.window.scrollY = 0; f.api.init();
+  f.events.get('pageshow')();
+  assert.deepEqual(f.scrolls, []);
 });
 
 test('rotation handles iOS screen dimensions that remain in portrait order', () => {
