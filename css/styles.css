@@ -1002,19 +1002,14 @@ button {
   border: 1px solid var(--border-light);
   cursor: pointer;
   overflow: hidden;
-  transition: transform var(--duration-fast) var(--spring),
-              background var(--duration-fast),
+  transition: background var(--duration-fast),
               border-color var(--duration-fast);
-  will-change: transform;
+  position: relative;
 }
 
 .camera-card:hover {
   background: var(--surface-raised);
   border-color: var(--border);
-}
-
-.camera-card:active {
-  transform: scale(0.97);
 }
 
 .camera-card.highlighted {
@@ -1037,10 +1032,10 @@ button {
 
 .camera-thumb img {
   width: 100%;
+  height: auto;
   display: block;
   aspect-ratio: 16 / 9;
   object-fit: cover;
-  transition: opacity var(--duration) var(--ease-out);
 }
 
 /* Placeholder state: hide image, show background shimmer */
@@ -1050,7 +1045,8 @@ button {
 }
 
 /* Shimmer animation on the thumb container while image is loading */
-.camera-thumb:has(img[data-src]) {
+.camera-thumb:has(> img[data-src]),
+.cluster-slide:has(img[data-src]) {
   background: linear-gradient(
     110deg,
     var(--surface) 30%,
@@ -1299,61 +1295,45 @@ button {
   position: fixed;
   inset: 0;
   z-index: 2000;
-  background: rgba(0, 0, 0, 0.7);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  visibility: hidden;
   display: flex;
   align-items: center;
   justify-content: center;
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity var(--duration) var(--ease-out);
+  touch-action: none;
 }
 
-.modal-overlay.active {
+.modal-overlay.active, .modal-overlay.closing {
+  visibility: visible;
+}
+
+.modal-overlay.closing {
+  pointer-events: none;
+}
+
+.modal-overlay::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.7);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 320ms var(--ease-out);
+}
+
+.modal-overlay.active::before {
   opacity: 1;
-  pointer-events: auto;
 }
 
 .modal {
   position: relative;
   width: 100%;
   max-width: 800px;
+  max-height: 90dvh;
   background: var(--navy);
   border-radius: 16px;
   overflow: hidden;
-  opacity: 0;
-  transform: translateY(20px);
-  transition: opacity var(--duration) var(--ease-out),
-              transform var(--duration) var(--spring);
-  max-height: 95vh;
-}
-
-.modal-overlay.active .modal {
-  opacity: 1;
-  transform: translateY(0);
-}
-
-/* FLIP transition clone — floats from card position to modal position */
-.modal-transition-clone {
-  position: fixed;
-  z-index: 2001;
-  overflow: hidden;
-  will-change: width, height, top, left, border-radius;
-  transition: width var(--duration-slow) var(--spring),
-              height var(--duration-slow) var(--spring),
-              top var(--duration-slow) var(--spring),
-              left var(--duration-slow) var(--spring),
-              border-radius var(--duration-slow) var(--spring);
-  box-shadow: var(--shadow-lg);
-  pointer-events: none;
-}
-
-.modal-transition-clone img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  display: block;
 }
 
 .modal-header {
@@ -1372,8 +1352,8 @@ button {
   transition: opacity var(--duration) var(--ease-out);
 }
 
-/* Hide header overlay during FLIP animation, fade in after */
-.modal.flip-animating .modal-header {
+.modal-overlay:not(.active) .modal-header,
+.modal-overlay:not(.active) :is(.cluster-dots, .cluster-arrow) {
   opacity: 0;
 }
 
@@ -1419,38 +1399,19 @@ button {
 }
 
 .modal-image-container {
-  position: relative;
-  width: 100%;
-  background: var(--navy);
+  position: absolute;
+  inset: 0;
   overflow: hidden;
-  flex-shrink: 0;
 }
 
-.modal-image-container > img {
+.modal-image-container :is(.cluster-track, .cluster-slide, img) {
+  height: 100%;
+}
+
+.modal-image-container img {
   width: 100%;
   display: block;
-  background: var(--navy);
-}
-
-/* Modal carousel (reuses cluster-card patterns) */
-.modal-image-container .cluster-track {
-  display: flex;
-  width: 100%;
-  transition: transform 0.3s var(--spring);
-  will-change: transform;
-}
-
-.modal-image-container .cluster-slide {
-  flex: 0 0 100%;
-  width: 100%;
-  min-width: 0;
-  position: relative;
-}
-
-.modal-image-container .cluster-slide img {
-  width: 100%;
-  display: block;
-  background: var(--navy);
+  object-fit: contain;
 }
 
 .modal-image-container .cluster-dots {
@@ -1472,31 +1433,22 @@ button {
   }
 }
 
-.modal-loading {
+/* Keep the current direction visible and avoid flashing a loading
+   overlay on cache hits and other short waits. */
+.loading-slide::after {
+  content: '';
   position: absolute;
-  inset: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: rgba(15, 23, 42, 0.6);
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity var(--duration-fast);
-}
-
-.modal-loading.active {
-  opacity: 1;
-}
-
-.spinner {
-  width: 32px;
-  height: 32px;
-  border: 3px solid var(--border);
-  border-top-color: var(--green);
+  z-index: 3;
+  top: calc(50% - 14px);
+  left: calc(50% - 14px);
+  width: 28px;
+  height: 28px;
+  border: 3px solid #0005;
+  border-top-color: white;
   border-radius: 50%;
-  animation: spin 0.7s linear infinite;
+  pointer-events: none;
+  animation: spin .7s linear infinite, fadeIn .15s .25s backwards;
 }
-
 
 /* =============================================================
    Shared Status Bar
@@ -1681,16 +1633,6 @@ button {
     padding-bottom: calc(var(--safe-bottom) + 20px);
   }
 
-  .modal {
-    max-width: 800px;
-    border-radius: 16px;
-    margin: auto;
-    max-height: 90vh;
-  }
-
-  .modal-transition-clone.to-modal {
-    border-radius: 16px;
-  }
 }
 
 /* Large desktop */
@@ -1719,29 +1661,6 @@ button {
     transform: translateY(8px);
   }
 }
-
-.camera-card {
-  animation: cardIn var(--duration) var(--spring) both;
-}
-
-@keyframes cardIn {
-  from {
-    opacity: 0;
-    transform: translateY(16px) scale(0.97);
-  }
-}
-
-/* Stagger animation for cards */
-.camera-card:nth-child(1) { animation-delay: 0ms; }
-.camera-card:nth-child(2) { animation-delay: 30ms; }
-.camera-card:nth-child(3) { animation-delay: 60ms; }
-.camera-card:nth-child(4) { animation-delay: 90ms; }
-.camera-card:nth-child(5) { animation-delay: 120ms; }
-.camera-card:nth-child(6) { animation-delay: 150ms; }
-.camera-card:nth-child(7) { animation-delay: 180ms; }
-.camera-card:nth-child(8) { animation-delay: 210ms; }
-.camera-card:nth-child(9) { animation-delay: 240ms; }
-.camera-card:nth-child(10) { animation-delay: 270ms; }
 
 /* =============================================================
    Cluster Card Pagination
@@ -2130,27 +2049,53 @@ button {
 .weather-info-btn { flex:0 0 24px;min-height:36px;font-size:19px!important;padding:0; }
 .weather-panel button:disabled { opacity:.4; }
 .weather-panel button:focus-visible,.weather-panel input:focus-visible { outline:3px solid var(--green);outline-offset:2px; }
-.weather-track { position:relative;margin:5px 2px 0; }
-#weatherTime { display:block;appearance:none;-webkit-appearance:none;width:100%;height:22px;margin:0;background:transparent;position:relative;z-index:2;cursor:pointer; }
-#weatherTime::-webkit-slider-runnable-track { height:6px;border-radius:5px;background:linear-gradient(to right,var(--text) 0 var(--weather-now),var(--border) var(--weather-now) 100%); }
-#weatherTime::-moz-range-track { height:6px;border-radius:5px;background:linear-gradient(to right,var(--text) 0 var(--weather-now),var(--border) var(--weather-now) 100%); }
-#weatherTime::-webkit-slider-thumb { appearance:none;-webkit-appearance:none;width:15px;height:15px;margin-top:-4.5px;border:1px solid var(--border);border-radius:50%;background:var(--surface-raised);box-shadow:0 1px 3px #0003; }
-#weatherTime::-moz-range-thumb { width:15px;height:15px;border:1px solid var(--border);border-radius:50%;background:var(--surface-raised);box-shadow:0 1px 3px #0003; }
-#weatherNow { position:absolute;left:var(--weather-now);transform:translateX(-50%);top:5px;width:1px;height:12px;border-left:1px solid var(--surface-raised);padding:0;z-index:3; }
-#weatherNow::after { content:'';position:absolute;width:24px;height:24px;left:-12px;top:7px; }
-.weather-ticks { height:15px;position:relative;color:var(--text-secondary);font-size:9px; }
+/* The rail spans the native thumb's center-to-center travel. The Now
+   button sits below the drag surface so it can't intercept a swipe. */
+.weather-track { --radius:9px;position:relative;margin:0 var(--radius); }
+#weatherScrubber { position:relative;cursor:pointer;touch-action:none;user-select:none;-webkit-user-select:none; }
+#weatherScrubber::before {
+  content:'';position:absolute;inset:calc(50% - 3px) 0;border-radius:3px;
+  background:linear-gradient(to right,var(--text) var(--weather-progress,0%),var(--text-muted) 0);
+}
+
+#weatherScrubber::after {
+  content:'';position:absolute;left:var(--weather-now);top:50%;transform:translate(-50%,-50%);
+  width:2px;height:12px;border-radius:1px;background:var(--surface-raised);box-shadow:0 0 0 1px var(--border);
+}
+#weatherTime {
+  display:block;appearance:none;-webkit-appearance:none;position:relative;z-index:1;
+  left:calc(-1 * var(--radius));width:calc(100% + 2 * var(--radius));height:34px;
+  margin:0;background:transparent;
+}
+#weatherTime::-webkit-slider-runnable-track { background:transparent; }
+#weatherTime::-moz-range-track { background:transparent; }
+#weatherTime::-webkit-slider-thumb {
+  appearance:none;-webkit-appearance:none;box-sizing:border-box;width:calc(2 * var(--radius));height:calc(2 * var(--radius));
+  border:1px solid #0003;border-radius:50%;background:white;box-shadow:0 1px 4px #0005;
+}
+#weatherTime::-moz-range-thumb {
+  box-sizing:border-box;width:calc(2 * var(--radius));height:calc(2 * var(--radius));
+  border:1px solid #0003;border-radius:50%;background:white;box-shadow:0 1px 4px #0005;
+}
+#weatherNow {
+  position:absolute;left:var(--weather-now);transform:translateX(-50%);bottom:-7px;
+  height:24px;min-width:36px;font-size:10px;font-weight:600;
+}
+.weather-ticks { height:17px;position:relative;color:var(--text-secondary);font-size:10px;line-height:24px; }
 .weather-ticks span { position:absolute;transform:translateX(-50%);white-space:nowrap; }
-.weather-ticks span:first-child { transform:none; }.weather-ticks span:last-child { transform:translateX(-100%); }
-.weather-popover { position:fixed;width:210px;max-height:calc(100dvh - 24px);overflow:auto;z-index:1200;padding:12px 14px;border-radius:20px;background:var(--surface-raised);border:1px solid var(--border);box-shadow:var(--shadow-lg);font-size:11px; }
+.weather-ticks span:first-child { transform:translateX(-9px); }
+.weather-ticks span:last-child { transform:translateX(calc(-100% + 9px)); }
+.weather-panel:has(#weatherRange12[aria-pressed="true"]) .weather-ticks span:first-child { display:none; }
+.weather-popover { position:fixed;width:234px;max-height:calc(100dvh - 24px);overflow:auto;z-index:1200;padding:12px 14px;border-radius:20px;background:var(--surface-raised);border:1px solid var(--border);box-shadow:var(--shadow-lg);font-size:11px; }
 .weather-popover-heading { display:flex;align-items:center;justify-content:space-between;font-size:14px; }
 .weather-popover-heading button { font-size:22px;min-height:32px;min-width:32px; }
-.weather-legend { display:flex;gap:12px;height:145px;margin:10px 0 12px; }
+.weather-legend { display:flex;gap:12px;height:100px;margin:10px 0 12px; }
 .weather-legend-ramp { width:5px;border-radius:5px;background:linear-gradient(to top,#2b95f2 0%,#6463e4 30%,#a041da 50%,#d552b8 67%,#f6a264 82%,#ffef7d 100%); }
 .weather-legend-labels { display:flex;flex-direction:column;justify-content:space-between;color:var(--text-secondary);font-size:13px; }
 .weather-popover p { color:var(--text-secondary);line-height:1.45;margin:8px 0; }
 #weatherCredit { color:var(--text-secondary);font-size:10px; }#weatherCredit a { color:inherit; }
 .camera-timeline-label { position:absolute;left:10px;top:10px;max-width:calc(100% - 20px);padding:4px 7px;background:#111b;color:white;font-size:10px;border-radius:7px;z-index:4;pointer-events:none; }
-.camera-timeline-held { opacity:.58!important; }.camera-timeline-latest { opacity:.78!important; }
+.camera-timeline-latest { opacity:.78!important; }
 @media (min-width:769px) {
  .weather-toggle { position:fixed;top:auto;right:auto;left:calc(50% - 52px);bottom:104px; }
  .weather-panel { position:fixed;bottom:16px;right:auto;width:calc(50% - 76px); }
@@ -2159,5 +2104,32 @@ button {
 
 /* Geographic no-data mask with a constant-width, Apple Weather style hatch. */
 .weather-forecast-hatching { position:absolute;inset:0;z-index:450;pointer-events:none;background:repeating-linear-gradient(135deg,transparent 0 4px,rgba(110,118,128,.23) 4px 5px,transparent 5px 8px);mask-repeat:no-repeat;-webkit-mask-repeat:no-repeat;mask-mode:alpha; }
-.weather-availability { margin:4px 0 0;text-align:center;color:var(--text-secondary);font-size:11px;line-height:16px; }
-.weather-availability[hidden] { display:none; }
+
+/* A raised camera sheet leaves just a narrow strip of map on phones. */
+@media (max-width:768px) {
+  .sheet.revealed .weather-panel:not([hidden]) {
+    display:flex;align-items:center;gap:4px;padding:4px 8px;bottom:calc(100% + 10px);
+  }
+  .sheet.revealed .weather-controls { display:contents; }
+  .sheet.revealed .weather-caption { flex:0 0 55px; }
+  .sheet.revealed .weather-ticks, .sheet.revealed #weatherNow { display:none; }
+  .sheet.revealed #weatherStamp { font-size:10px;line-height:12px;color:var(--text-secondary); }
+  .sheet.revealed .weather-panel:not([data-phase="forecast"]) #weatherStamp { font-size:0; }
+  .sheet.revealed .weather-panel:not([data-phase="forecast"]) #weatherStamp::before { content:'Radar';font-size:10px; }
+  .sheet.revealed #weatherStatus .weather-detail { display:none; }
+  .sheet.revealed #weatherStatus { font-size:11px;color:var(--text);font-variant-numeric:tabular-nums; }
+  .sheet.revealed .weather-track { flex:1;min-width:0; }
+  .sheet.revealed .weather-segments, .sheet.revealed .weather-info-btn { order:1; }
+}
+
+@media (max-width:768px) and (max-height:740px) {
+  .sheet.revealed .weather-toggle { top:-96px;right:56px; }
+}
+
+@media (max-width:374px) {
+  .sheet.revealed .weather-panel { right:12px; }
+  .sheet.revealed:has(.weather-panel:not([hidden])) .map-toggle,
+  .sheet.revealed:has(.weather-panel:not([hidden])) .map-center-btn { top:-102px; }
+  .sheet.revealed:has(.weather-panel:not([hidden])) .map-center-btn { right:56px; }
+  .sheet.revealed:has(.weather-panel:not([hidden])) .weather-toggle { right:100px; }
+}

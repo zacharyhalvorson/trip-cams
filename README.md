@@ -110,8 +110,8 @@ shows a shared blue-to-yellow relative-intensity legend and source attribution.
 provides experimental radar extrapolation for 1h and hourly HRDPS rain-equivalent rates
 for 12h. Forecasts are pinned to their model run and load independently of observed radar;
 cold forecast renders can take tens of seconds. The proxy caches only validated PNGs,
-and applies a trusted shared intensity style. Gray areas may lack radar coverage. Diagonal hatching marks forecast no-data pixels,
-with an availability label below the timeline; valid dry forecasts stay clear. These are not road-ice or precipitation-type predictions.
+and applies a trusted shared intensity style. Gray areas may lack radar coverage. Diagonal hatching marks gaps in forecast data.
+Valid dry forecasts stay clear. These are not road-ice or precipitation-type predictions.
 
 Only ready frames play; scrubbing selects the nearest actual frame and pauses playback.
 Failed updates keep the previous image and its timestamp. Viewed weather has a separate
@@ -121,8 +121,8 @@ cancels image work; a manually paused timeline stays paused after returning.
 
 DriveBC's public ReplayTheDay service supplies actual earlier camera captures when
 available (closest preceding capture within 15 minutes). Other cameras are labeled Latest
-rather than presenting current images as historical. Forecast time holds and dims the latest
-camera image. There is no continuous recording service or archival storage.
+when viewing past radar. Cameras return to live images during the forecast.
+There is no continuous recording service or archival storage.
 
 ## Camera Data Sources
 

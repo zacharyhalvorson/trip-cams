@@ -23,7 +23,6 @@ const CameraTimeline = (() => {
     return promise;
   }
   function mark(img,text,kind){
-    img.classList.toggle('camera-timeline-held',kind==='forecast');
     img.classList.toggle('camera-timeline-latest',kind==='latest');
     const parent=img.parentElement;if(!parent)return;
     let label=parent.querySelector(':scope > .camera-timeline-label');
@@ -36,32 +35,37 @@ const CameraTimeline = (() => {
     if(!img)return false;
     let state=states.get(img);
     if(!state){state={live,generation:0,liveError:img.onerror,liveLoad:img.onload};states.set(img,state);}
-    if(register){state.liveError=img.onerror;state.liveLoad=img.onload;}
-    // Keep a forecast snapshot stable even when the ordinary refresh timer runs.
-    if(!selected?.enabled||!selected.forecast)state.live=live;
+    if(register){state.live=live;state.liveError=img.onerror;state.liveLoad=img.onload;}
     const generation=++state.generation,selection=selected;
-    if(!selection?.enabled){img.onload=state.liveLoad;img.onerror=state.liveError;mark(img,'','');return false;}
+    if(!selection?.enabled||selection.forecast){
+      img.onload=state.liveLoad;img.onerror=state.liveError;mark(img,'','');
+      if(selection?.forecast){assign(img,state.live);return true;}
+      return false;
+    }
     const latest=()=>{
       state.historical=false;img.onerror=state.liveError;
-      const text=selection.forecast?'Latest · Held for forecast':'Latest · No replay',kind=selection.forecast?'forecast':'latest';
-      const loaded=()=>{state.liveLoad?.();if(state.generation===generation)mark(img,text,kind);};
+      const loaded=()=>{state.liveLoad?.();if(state.generation===generation)mark(img,'Latest · No replay','latest');};
       img.onload=loaded;assign(img,state.live);
-      if(img.complete&&img.naturalWidth)loaded();else mark(img,'Loading latest…',kind);
+      if(img.complete&&img.naturalWidth)loaded();else mark(img,'Loading latest…','latest');
     };
-    if(selection.forecast){latest();return true;}
     const match=/^bc-(\d+)$/.exec(id||img.dataset.cameraId||'');
     if(!match){latest();return true;}
     // Avoid presenting an old replay while the new selection is being checked.
     mark(img,'Loading replay…','latest');
     history(match[1]).then(tokens=>{
-      if(state.generation!==generation||selected!==selection||!img.isConnected)return;
+      if(state.generation!==generation||!img.isConnected)return;
+      if(selected!==selection){show(img,state.live,id);return;}
       const token=preceding(tokens,selection.time);if(!token){latest();return;}
       const url=`https://www.drivebc.ca/images/replaytheday/${match[1]}/${token}.jpg`;
       state.historical=true;
       img.onerror=()=>{if(state.generation!==generation)return;img.onerror=null;latest();};
       const loaded=()=>{state.liveLoad?.();if(state.generation===generation)mark(img,new Date(captureTime(token)).toLocaleTimeString([],{hour:'numeric',minute:'2-digit'})+' · Replay','');};
       img.onload=loaded;assign(img,url);if(img.complete&&img.naturalWidth)loaded();
-    }).catch(()=>{if(state.generation===generation&&selected===selection)latest();});
+    }).catch(()=>{
+      if(state.generation!==generation)return;
+      if(selected!==selection)show(img,state.live,id);
+      else latest();
+    });
     return true;
   }
   function init(){

@@ -64,7 +64,7 @@ function appFixture() {
     setup() { cacheDom(); initListScrollExpand(); },
     resume: refreshLocationOnResume, center: centerMap, decode: decodeStopFromHash,
     reveal: revealSheet, collapse: collapseSheet, highlight: highlightCard, gesture() { _mapGestureVersion++; },
-    load: loadCameras,
+    load: loadCameras, carousel: initCarousel,
     status: updateOnlineStatus, showUpdate: _showUpdateBanner,
     statusAction: _onStatusAction, dismissStatus: _dismissConnectionNotice,
     setConnection(online, sources = [], savedImageAt = 0) {
@@ -76,7 +76,7 @@ function appFixture() {
     },
     configureRefresh(fn) { refreshCameraData = fn; },
     refreshCameras: refreshCameraData,
-    configureCameraRefresh(load, image) { loadCameras = load; loadListImage = image; },
+    configureCameraRefresh(load, image) { loadCameras = load; loadCameraImage = image; },
     tracking(cameras, path = []) { filteredCameras = cameras; currentWaypoints = path; setupScrollTracking(cameras); },
     navigateIncident: _navigateToIncident,
     configure(api, cameras, onRender) {
@@ -203,6 +203,35 @@ test('camera retry refreshes metadata and only the visible camera directions', a
     (image, force) => calls.push([image, force]));
   await f.app.refreshCameras();
   assert.deepEqual(calls, [['metadata', true], [activeImage, true]]);
+});
+
+test('carousel keeps the displayed slide until decode and ignores superseded or closed selections', async () => {
+  const f = appFixture(), host = element(), track = element();
+  const prev = element(), next = element(), pages = [];
+  const images = [0, 1, 2].map(() => {
+    const ready = deferred();
+    return { ...element(), complete: true, naturalWidth: 640, decode: () => ready.promise, ready };
+  });
+  host.querySelector = selector => ({
+    '.cluster-track': track, '.cluster-arrow-prev': prev, '.cluster-arrow-next': next,
+  })[selector];
+  track.children = images.map(img => ({ querySelector: () => img }));
+  let active = true;
+  const select = f.app.carousel(host, images, 0, page => pages.push(page), () => active);
+  const slow = select(1);
+  assert.equal(track.style.transform, undefined);
+  const latest = select(2);
+  images[2].ready.resolve();
+  await latest;
+  assert.equal(track.style.transform, 'translateX(-200%)');
+  images[1].ready.resolve();
+  await slow;
+  assert.deepEqual(pages, [2]);
+  const pending = select(0);
+  active = false;
+  images[0].ready.resolve();
+  await pending;
+  assert.deepEqual(pages, [2]);
 });
 
 test('camera focus scrolls only its list and keeps the page behind Safari stationary', () => {
@@ -342,6 +371,32 @@ test('returning to the app updates the dot, preserves viewport, and throttles GP
   assert.equal(f.locations.length, 1, 'repeat resume should not request GPS again');
   f.app.center();
   assert.equal(f.moves.length, 1, 'explicit location button still recenters');
+});
+
+test('a saved catalog during refresh only triggers Retry if the refresh fails', async () => {
+  for (const failed of [false, true]) {
+    const f = appFixture(), bar = f.get('#updateBanner');
+    const cached = [{ id: 'wa-old', region: 'WA' }];
+    const done = deferred(), painted = deferred();
+    f.app.configure({
+      getCachedImmediate: () => cached,
+      hasRegion: r => r === 'WA',
+      getRegionsForRoute: async () => ['WA'],
+      async fetchProgressive(publish) {
+        publish('WA', { data: cached, stale: true });
+        painted.resolve();
+        await done.promise;
+        publish('WA', failed ? { data: cached, stale: true, error: 'timeout' } : { data: cached });
+      },
+    }, [], () => {});
+    const loading = f.app.load(true);
+    await painted.promise;
+    f.app.status();
+    assert.equal(bar.classList.contains('visible'), false);
+    done.resolve();
+    await loading;
+    assert.equal(bar.classList.contains('visible'), failed);
+  }
 });
 
 test('custom-route cache stays visible while partial region results arrive', async () => {

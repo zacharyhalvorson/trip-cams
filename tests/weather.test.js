@@ -79,9 +79,9 @@ function fixture(overrides={}) {
   const elements=new Map(),events={},mapEvents={},timers=new Map(),overlays=[],urls=new Set(),emitted=[],animationFrames=new Map();
   let timerID=0,urlID=0,now=Date.parse('2026-12-04T17:00Z');
   const element=id=>{
-    if(!elements.has(id))elements.set(id,{textContent:'',value:'0',hidden:true,dataset:{},style:{setProperty(){}},attrs:{},listeners:{},classList:{toggle(){}},
+    if(!elements.has(id))elements.set(id,{textContent:'',value:'0',hidden:true,dataset:{},style:{setProperty(k,v){this[k]=v;}},attrs:{},listeners:{},classList:{toggle(){}},
       setAttribute(k,v){this.attrs[k]=v;},addEventListener(k,v){this.listeners[k]=v;},replaceChildren(){},appendChild(){},contains(){return false;},focus(){},
-      getBoundingClientRect:()=>({top:400,right:350}),offsetHeight:250,offsetWidth:210});
+      setPointerCapture(id){this.captured=id;},getBoundingClientRect:()=>({top:400,right:350,left:50,width:300}),offsetHeight:250,offsetWidth:210});
     return elements.get(id);
   };
   const frames=[-50,-40,-30,-20,-10].map((m,i)=>({time:now+m*60000,mode:'radar',key:'r'+i}));
@@ -236,12 +236,35 @@ test('forecast no-data hatching follows map coordinates and releases its mask on
   scale=20;events.zoom();assert.equal(children[0].style.maskSize,'400px 200px');
   hatching.clear();assert.equal(children[0].removed,true);assert.equal(urls.size,0);events.move();
 });
-test('forecast availability note appears for no-data and disappears on return to observations',async()=>{
-  const f=fixture({asset:async(frame,area)=>({blob:new Blob(['png']),maskBlob:frame.mode==='radar'?null:new Blob(['mask']),bounds:area.bounds})});
-  f.click('weatherToggle');await f.flush();assert.equal(f.e('weatherAvailability').hidden,true);
-  f.e('weatherTime').value=String(Date.parse('2026-12-04T17:20Z'));f.e('weatherTime').listeners.input();await f.flush();
-  assert.equal(f.e('weatherAvailability').hidden,false);f.click('weatherNow');await f.flush();assert.equal(f.e('weatherAvailability').hidden,true);
-  f.click('weatherToggle');assert.equal(f.e('weatherAvailability').hidden,true);
+test('dragging past Now keeps progress under the finger and clamps at both ends',async()=>{
+  const f=fixture();f.click('weatherToggle');await f.flush();
+  const rail=f.e('weatherScrubber'),slider=f.e('weatherTime');
+  const now=f.e('weatherPanel').style['--weather-now'];
+  rail.listeners.pointerdown({button:0,pointerId:1,clientX:80,preventDefault(){}});
+  assert.equal(rail.captured,1);
+  rail.listeners.pointermove({pointerId:1,clientX:275});await f.flush();
+  assert.equal(rail.style['--weather-progress'],'75%');
+  assert.equal(f.e('weatherPanel').style['--weather-now'],now);
+  assert.equal(f.emitted.at(-1).forecast,true);
+  assert.equal(Number(slider.value),Number(slider.min)+.75*(slider.max-slider.min));
+  rail.listeners.pointermove({pointerId:1,clientX:400});
+  assert.equal(rail.style['--weather-progress'],'100%');
+  rail.listeners.pointermove({pointerId:1,clientX:0});
+  assert.equal(rail.style['--weather-progress'],'0%');
+  rail.listeners.lostpointercapture({pointerId:1});
+  rail.listeners.pointermove({pointerId:1,clientX:350});
+  assert.equal(rail.style['--weather-progress'],'0%');
+  f.click('weatherToggle');
+});
+
+test('12h advances at a faster cadence with matching progress animation',async()=>{
+  const f=fixture();f.click('weatherToggle');await f.flush();f.click('weatherRange12');await f.flush();
+  f.run(500);await f.flush();
+  const start=Number(f.e('weatherTime').value),end=f.emitted.at(-1).time;
+  assert.ok(end>start);
+  f.animate(250);assert.equal(Number(f.e('weatherTime').value),(start+end)/2);
+  f.animate(250);assert.equal(Number(f.e('weatherTime').value),end);
+  f.click('weatherToggle');
 });
 
 test('direct forecast fallback sends the actual style instead of the relay-only style name',async()=>{
@@ -273,7 +296,8 @@ test('automatic playback moves the knob continuously and touching it cancels tha
   const start=Number(f.e('weatherTime').value);f.run(1100);await f.flush();
   const end=f.emitted.at(-1).time;assert.ok(end>start);assert.equal(Number(f.e('weatherTime').value),start);
   f.animate(550);const middle=Number(f.e('weatherTime').value);assert.ok(middle>start&&middle<end);
-  f.e('weatherTime').listeners.pointerdown();assert.equal(f.animationFrames.size,0);f.animate(550);
+  const slider=f.e('weatherTime'),clientX=50+300*(middle-slider.min)/(slider.max-slider.min);
+  f.e('weatherScrubber').listeners.pointerdown({pointerId:1,clientX,button:0,preventDefault(){}});assert.equal(f.animationFrames.size,0);f.animate(550);
   assert.equal(Number(f.e('weatherTime').value),middle);assert.equal(f.e('weatherPlay').attrs['aria-pressed'],'false');f.click('weatherToggle');
 });
 test('late frame loading cannot snap a manually positioned knob back to a source timestamp',async()=>{

@@ -794,6 +794,7 @@ const App = (() => {
     _routeLoad = { controller: new AbortController(), loading: new Set(), loaded: new Set() };
     _cameraSources.clear();
     _savedImageAt = 0;
+    updateOnlineStatus();
     const generation = ++_routeGeneration; // Cancel any in-flight loads from previous route
 
     // Reset incident baseline for new route — next poll will seed the
@@ -884,12 +885,12 @@ const App = (() => {
           allCameras = [...next.values()];
         }
         debounce.schedule();
-        updateOnlineStatus();
       }, needed, { signal: state.controller.signal, force });
       debounce.flush();
       if (generation !== _routeGeneration) return;
       needed.forEach(r => { state.loading.delete(r); state.loaded.add(r); });
       _loadingCameras = state.loading.size > 0;
+      updateOnlineStatus();
       applyFilters();
       if (!_loadingCameras) dom.skeletonList.classList.add('hidden');
       requestAnimationFrame(() => _openCameraFromHash());
@@ -898,6 +899,7 @@ const App = (() => {
       console.warn('Camera loading failed:', e.message);
       state.loading.clear();
       _loadingCameras = false;
+      updateOnlineStatus();
       applyFilters();
       dom.skeletonList.classList.add('hidden');
     }
@@ -1150,10 +1152,9 @@ const App = (() => {
     return days === 1 ? '1 day ago' : `${days} days ago`;
   }
 
-  function buildCameraCard(cam, index, showRegion, nowMs) {
+  function buildCameraCard(cam, showRegion, nowMs) {
     const card = document.createElement('div');
     card.dataset.id = cam.id;
-    card.style.animationDelay = `${Math.min(index * 30, 300)}ms`;
 
     const hasImage = cam.imageUrl && cam.status === 'active';
     const regionBadge = showRegion ? `<span class="thumb-region ${_esc(cam.region)}">${_esc(cam.region)}</span>` : '';
@@ -1163,8 +1164,7 @@ const App = (() => {
       const imgSrc = cam.thumbnailUrl || cam.imageUrl;
       card.innerHTML = `
         <div class="camera-thumb">
-          <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
-               data-src="${_esc(imgSrc)}" data-camera-id="${_esc(cam.id)}"
+          <img data-src="${_esc(imgSrc)}" data-camera-id="${_esc(cam.id)}"
                alt="${_esc(cam.name)}"
                width="640" height="360"
                loading="lazy">
@@ -1198,15 +1198,40 @@ const App = (() => {
     return card;
   }
 
-  // Build a paginated cluster card with scroll-snap slides for each camera
-  function buildClusterCard(cluster, index, showRegion, nowMs) {
+  // Keep the current slide on screen while the selected camera loads. A
+  // second gesture can supersede a slow request without moving the track.
+  const selectCardPage = new WeakMap();
+  async function prepareSlide(img, host) {
+    if (!img.complete || !img.naturalWidth) await waitForSlide(img, host);
+    // A loaded image can still need decoding before WebKit can paint it.
+    try { await img.decode(); } catch { /* the source changed or failed */ }
+  }
+
+  function waitForSlide(img, host) {
+    host.classList.add('loading-slide');
+    return new Promise(resolve => {
+      const finish = () => {
+        clearTimeout(timer);
+        img.removeEventListener('load', finish);
+        img.removeEventListener('error', failed);
+        resolve();
+      };
+      // The normal error handler replaces a failed camera with a placeholder.
+      const failed = () => { if (img.complete) finish(); };
+      const timer = setTimeout(() => { img.onerror?.(); finish(); }, 12000);
+      img.addEventListener('load', finish);
+      img.addEventListener('error', failed);
+    });
+  }
+
+  // Build a paginated cluster card
+  function buildClusterCard(cluster, showRegion, nowMs) {
     const cams = cluster.cameras;
     const firstCam = cams[0];
     const card = document.createElement('div');
     card.className = 'camera-card cluster-card';
     card.dataset.id = firstCam.id; // primary camera id for map sync
     card.dataset.clusterIds = cams.map(c => c.id).join(',');
-    card.style.animationDelay = `${Math.min(index * 30, 300)}ms`;
 
     const regionBadge = showRegion ? `<span class="thumb-region ${_esc(firstCam.region)}">${_esc(firstCam.region)}</span>` : '';
 
@@ -1219,8 +1244,7 @@ const App = (() => {
       const showDir = dir && dir.toLowerCase() !== 'unknown' && !nameLower.includes(dir.toLowerCase());
       return `
         <div class="cluster-slide" data-cam-id="${cam.id}" data-slide-idx="${i}">
-          <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
-               data-src="${_esc(imgSrc)}" data-camera-id="${_esc(cam.id)}"
+          <img data-src="${_esc(imgSrc)}" data-camera-id="${_esc(cam.id)}"
                alt="${_esc(cam.name)}"
                width="640" height="360"
                loading="lazy">
@@ -1252,29 +1276,65 @@ const App = (() => {
       </div>
     `;
 
-    // ── Pagination state & logic ──
-    const track = card.querySelector('.cluster-track');
-    const dots = card.querySelectorAll('.cluster-dot');
-    const prevBtn = card.querySelector('.cluster-arrow-prev');
-    const nextBtn = card.querySelector('.cluster-arrow-next');
     let currentPage = 0;
-
-    function goToPage(page) {
-      if (page < 0 || page >= cams.length) return;
+    const select = initCarousel(card, cams, currentPage, page => {
       currentPage = page;
       card.dataset.page = String(page);
-      loadListImage(track.children[page].querySelector("img"));
+      card.dataset.id = cams[page].id;
+      _invalidateScrollMeasurements?.();
+    });
+    selectCardPage.set(card, select);
+
+    // ── Click opens modal for current page camera ──
+    card.addEventListener('click', () => {
+      openModal(cams[currentPage], cluster, card);
+    });
+
+    // ── Hover / focus map sync ──
+    card.addEventListener('mouseenter', () => {
+      _hoveredCameraId = cams[currentPage].id;
+      TripMap.hoverMarker(cams[currentPage].id);
+    });
+    card.addEventListener('mouseleave', () => {
+      _hoveredCameraId = null;
+      TripMap.unhoverMarker();
+    });
+
+    return card;
+  }
+
+  function initCarousel(host, cams, currentPage, onChange, isActive = () => true) {
+    const track = host.querySelector('.cluster-track');
+    const dots = host.querySelectorAll('.cluster-dot');
+    const prevBtn = host.querySelector('.cluster-arrow-prev');
+    const nextBtn = host.querySelector('.cluster-arrow-next');
+    let requestedPage = currentPage, selection = 0;
+    async function goToPage(page, immediate = false) {
+      if (page < 0 || page >= cams.length) return;
+      const version = ++selection;
+      requestedPage = page;
+      const img = track.children[page].querySelector('img');
+      loadCameraImage(img);
+      if (!immediate) await prepareSlide(img, host);
+      if (version !== selection || !isActive()) return;
+      host.classList.remove('loading-slide');
+      // Don't animate past intermediate directions that haven't loaded.
+      const jump = immediate || Math.abs(currentPage - page) > 1;
+      currentPage = page;
+      if (jump) track.style.transition = 'none';
       track.style.transform = `translateX(-${page * 100}%)`;
       dots.forEach((d, i) => d.classList.toggle('active', i === page));
       prevBtn.style.display = page === 0 ? 'none' : '';
       nextBtn.style.display = page === cams.length - 1 ? 'none' : '';
-      // Update card's primary data-id for map sync
-      card.dataset.id = cams[page].id;
-      _invalidateScrollMeasurements?.();
+      onChange(page);
+      if (jump) {
+        void track.offsetWidth;
+        track.style.transition = '';
+      }
     }
 
-    prevBtn.addEventListener('click', (e) => { e.stopPropagation(); goToPage(currentPage - 1); });
-    nextBtn.addEventListener('click', (e) => { e.stopPropagation(); goToPage(currentPage + 1); });
+    prevBtn.addEventListener('click', (e) => { e.stopPropagation(); goToPage(requestedPage - 1); });
+    nextBtn.addEventListener('click', (e) => { e.stopPropagation(); goToPage(requestedPage + 1); });
     dots.forEach(dot => {
       dot.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -1289,9 +1349,8 @@ const App = (() => {
     let wheelAccumX = 0;
     let wheelLocked = false;
     let wheelIdleTimer = null;
-    const clusterThumb = card.querySelector('.cluster-thumb');
 
-    clusterThumb.addEventListener('wheel', (e) => {
+    track.addEventListener('wheel', (e) => {
       if (Math.abs(e.deltaX) <= Math.abs(e.deltaY)) return;
       e.preventDefault();
       e.stopPropagation();
@@ -1306,7 +1365,7 @@ const App = (() => {
 
       if (Math.abs(wheelAccumX) >= 60) {
         const dir = wheelAccumX > 0 ? 1 : -1;
-        const targetPage = currentPage + dir;
+        const targetPage = requestedPage + dir;
 
         // Lock immediately — all subsequent inertia events are ignored
         wheelAccumX = 0;
@@ -1353,26 +1412,11 @@ const App = (() => {
     track.addEventListener('touchend', (e) => {
       if (!swiping) return;
       const dx = e.changedTouches[0].clientX - touchStartX;
-      if (dx < -40) goToPage(currentPage + 1);
-      else if (dx > 40) goToPage(currentPage - 1);
+      if (dx < -40) goToPage(requestedPage + 1);
+      else if (dx > 40) goToPage(requestedPage - 1);
     }, { passive: true });
 
-    // ── Click opens modal for current page camera ──
-    card.addEventListener('click', () => {
-      openModal(cams[currentPage], cluster, card);
-    });
-
-    // ── Hover / focus map sync ──
-    card.addEventListener('mouseenter', () => {
-      _hoveredCameraId = cams[currentPage].id;
-      TripMap.hoverMarker(cams[currentPage].id);
-    });
-    card.addEventListener('mouseleave', () => {
-      _hoveredCameraId = null;
-      TripMap.unhoverMarker();
-    });
-
-    return card;
+    return goToPage;
   }
 
   let _pendingRenderRaf = null;
@@ -1425,12 +1469,12 @@ const App = (() => {
     const restBatch = clusters.slice(INITIAL_RENDER_BATCH);
     const nowMs = Date.now();
 
-    const makeCard = (cluster, index) => {
+    const makeCard = cluster => {
       const key = JSON.stringify([showRegion, cluster.cameras]);
       const existing = reusable.get(key);
       if (existing) return existing;
-      const card = cluster.cameras.length === 1 ? buildCameraCard(cluster.cameras[0], index, showRegion, nowMs)
-        : buildClusterCard(cluster, index, showRegion, nowMs);
+      const card = cluster.cameras.length === 1 ? buildCameraCard(cluster.cameras[0], showRegion, nowMs)
+        : buildClusterCard(cluster, showRegion, nowMs);
       card.dataset.renderKey = key;
       return card;
     };
@@ -1440,7 +1484,7 @@ const App = (() => {
       requestAnimationFrame(() => { _mapInitiatedScroll = false; });
     };
     const fragment = document.createDocumentFragment();
-    firstBatch.forEach((cluster, i) => fragment.appendChild(makeCard(cluster, i)));
+    firstBatch.forEach(cluster => fragment.appendChild(makeCard(cluster)));
     dom.cameraList.appendChild(fragment);
     if (!restBatch.length) restoreScroll();
 
@@ -1449,7 +1493,7 @@ const App = (() => {
       _pendingRenderRaf = requestAnimationFrame(() => {
         _pendingRenderRaf = null;
         const restFragment = document.createDocumentFragment();
-        restBatch.forEach((cluster, i) => restFragment.appendChild(makeCard(cluster, INITIAL_RENDER_BATCH + i)));
+        restBatch.forEach(cluster => restFragment.appendChild(makeCard(cluster)));
         dom.cameraList.appendChild(restFragment);
         restoreScroll();
 
@@ -1468,7 +1512,6 @@ const App = (() => {
   }
 
   // Time-bucketed cache key: same URL reused within each bucket so SW cache hits.
-  // On good connections: 5-min buckets. On slow/offline: 30-min buckets.
   function cacheBustUrl(src) {
     const bucketMs = 5 * 60 * 1000;
     const bucket = Math.floor(Date.now() / bucketMs) * bucketMs;
@@ -1477,8 +1520,15 @@ const App = (() => {
     return url.href;
   }
 
-  function loadListImage(img, force = false) {
-    if (!img || (!img.dataset.src && !force)) return;
+  function loadCameraImage(img, force = false, preview = null) {
+    if (!img) return;
+    if (!img.dataset.src && !force) {
+      // A hidden direction may have missed intervening weather changes.
+      if (img.dataset.originalSrc && CameraTimeline.isActive()) {
+        CameraTimeline.show(img, img.dataset.originalSrc, img.dataset.cameraId);
+      }
+      return;
+    }
     const original = img.dataset.src || img.dataset.originalSrc;
     if (!original) return;
     img.dataset.originalSrc = original;
@@ -1487,7 +1537,13 @@ const App = (() => {
     img.onerror = () => { img.onerror = null; img.src = 'img/placeholder.svg'; img.alt += ' — image unavailable'; };
     const url = new URL(cacheBustUrl(original), window.location.href);
     if (force) { url.searchParams.set('_fresh', '1'); url.searchParams.set('_t', String(Date.now())); }
-    if (typeof CameraTimeline === 'undefined' || !CameraTimeline.show(img, url.href, img.dataset.cameraId, true)) img.src = url.href;
+    // Reuse the visible capture even across a cache-bucket boundary.
+    if (preview?.naturalWidth && preview.currentSrc && preview.dataset.cameraId === img.dataset.cameraId) {
+      img.src = preview.currentSrc;
+      if (preview.dataset.originalSrc === original && !CameraTimeline.isActive() &&
+          !preview.src.endsWith('/img/placeholder.svg')) url.href = preview.currentSrc;
+    }
+    if (!CameraTimeline.show(img, url.href, img.dataset.cameraId, true) && img.src !== url.href) img.src = url.href;
     img.removeAttribute('data-src');
   }
   let _lazyObserver = null;
@@ -1499,7 +1555,7 @@ const App = (() => {
     const loadCard = card => {
       const slides = card.querySelectorAll('.cluster-slide');
       const img = slides.length ? slides[Number(card.dataset.page) || 0].querySelector('img') : card.querySelector('img');
-      loadListImage(img);
+      loadCameraImage(img);
     };
     if ('IntersectionObserver' in window) {
       _lazyObserver = new IntersectionObserver(entries => {
@@ -1615,7 +1671,6 @@ const App = (() => {
         const origin = layoutTop(list);
         measurements = [...cards].filter(card => byId.has(card.dataset.id)).map(card => {
           const rect = card.getBoundingClientRect();
-          // offset geometry is unaffected by the card's pressed-state scale.
           const center = Number.isFinite(card.offsetTop) ? layoutTop(card) - origin + card.offsetHeight / 2
             : rect.top - bounds.top + list.scrollTop + rect.height / 2;
           return { center,
@@ -2093,14 +2148,12 @@ const App = (() => {
 
   // ── Modal ────────────────────────────────────────────────────
 
-  let _modalImageTimer = null;
   let _modalRefreshTimer = null;
   let _modalGeneration = 0;
   let _modalCluster = null; // cluster object when viewing a clustered camera
   let _modalClusterPage = 0;
   let _modalSourceCardEl = null; // reference to the card element that opened the modal
-  let _flipClone = null; // the floating image clone used during FLIP animation
-  let _modalOpenedViaHistory = false; // true when opened from popstate / URL parse
+  let _modalAnimation = null;
 
   // Prefer reduced motion?
   function _prefersReducedMotion() {
@@ -2138,116 +2191,73 @@ const App = (() => {
     return cardRect.bottom > listRect.top && cardRect.top < listRect.bottom;
   }
 
-  function _createFlipClone(imageSrc, rect, borderRadius) {
-    const clone = document.createElement('div');
-    clone.className = 'modal-transition-clone';
-    const img = document.createElement('img');
-    img.src = imageSrc;
-    clone.appendChild(img);
-    clone.style.top = rect.top + 'px';
-    clone.style.left = rect.left + 'px';
-    clone.style.width = rect.width + 'px';
-    clone.style.height = rect.height + 'px';
-    clone.style.borderRadius = borderRadius;
-    document.body.appendChild(clone);
-    return clone;
+  // Animate the displayed image itself. Its layout remains fixed throughout:
+  // the card is a centered cover crop of the contained detail image.
+  function animateDetail(thumb, opening) {
+    if (!thumb?.naturalWidth || !thumb.isConnected || _prefersReducedMotion() ||
+        !dom.modal.animate || !_isCardVisible(_modalSourceCardEl) ||
+        thumb.dataset.cameraId !== currentModalCamera.id) return;
+    const card = thumb.getBoundingClientRect();
+    const detail = dom.modal.getBoundingClientRect();
+    const fit = Math.min(detail.width / thumb.naturalWidth, detail.height / thumb.naturalHeight);
+    const scale = Math.max(card.width / thumb.naturalWidth, card.height / thumb.naturalHeight) / fit;
+    const x = card.left + card.width / 2 - detail.left - detail.width / 2;
+    const y = card.top + card.height / 2 - detail.top - detail.height / 2;
+    const cropX = Math.max(0, (detail.width - card.width / scale) / 2);
+    const cropY = Math.max(0, (detail.height - card.height / scale) / 2);
+    const cropped = {
+      transform: `translate(${x}px, ${y}px) scale(${scale})`,
+      clipPath: `inset(${cropY}px ${cropX}px round ${16 / scale}px)`,
+    };
+    const full = { transform: 'none', clipPath: 'inset(0px 0px round 16px)' };
+    _modalAnimation = dom.modal.animate(opening ? [cropped, full] : [full, cropped],
+      { duration: 320, easing: 'cubic-bezier(.25, 1, .5, 1)' });
+    _modalAnimation.onfinish = event => {
+      if (_modalAnimation !== event.target) return;
+      dom.modalOverlay.classList.remove('closing');
+      _modalAnimation = null;
+    };
+  }
+
+  function syncSourceCard(cam) {
+    if (!_modalSourceCardEl?.isConnected) _modalSourceCardEl = _findSourceCard(cam.id);
+    const card = _modalSourceCardEl;
+    if (card && card.dataset.id !== cam.id) {
+      const page = (card.dataset.clusterIds || '').split(',').indexOf(cam.id);
+      selectCardPage.get(card)?.(page, true);
+    }
+    return _getCardThumbImg(card);
   }
 
   function openModal(cam, cluster, sourceCard) {
-    const generation = ++_modalGeneration;
+    if (currentModalCamera?.id === cam.id && dom.modalOverlay.classList.contains('active')) return;
+    ++_modalGeneration;
+    dom.modalOverlay.classList.remove('closing');
+    _modalAnimation?.cancel();
+    _modalAnimation = null;
     currentModalCamera = cam;
     _modalCluster = cluster && cluster.cameras.length > 1 ? cluster : null;
-    _modalClusterPage = _modalCluster ? _modalCluster.cameras.indexOf(cam) : 0;
+    _modalClusterPage = _modalCluster ? _modalCluster.cameras.findIndex(c => c.id === cam.id) : 0;
     if (_modalClusterPage < 0) _modalClusterPage = 0;
 
-    // Find the source card if not provided
-    if (!sourceCard) sourceCard = _findSourceCard(cam.id);
     _modalSourceCardEl = sourceCard;
 
-    // Build modal image content (single image or carousel)
-    _buildModalImageContent();
+    // Reserve one viewport for the whole cluster so later slides, including
+    // different aspect ratios, never resize the centered dialog.
+    const thumb = syncSourceCard(cam);
+    dom.modal.style.aspectRatio = thumb?.naturalWidth ? `${thumb.naturalWidth} / ${thumb.naturalHeight}` : '4 / 3';
+    _buildModalImageContent(thumb);
     clearInterval(_modalRefreshTimer);
     _modalRefreshTimer = setInterval(() => {
       if (document.visibilityState !== 'hidden' && navigator.onLine !== false && !isSlowConnection()) {
-        _showModalImage(dom.modal.querySelector('.modal-image-container'), true);
+        const img = dom.modal.querySelectorAll('img')[_modalClusterPage];
+        loadCameraImage(img, true);
       }
     }, 30000);
     dom.modalName.textContent = cam.name;
 
-    // ── FLIP animation ──
-    const thumbImg = _getCardThumbImg(sourceCard);
-    const canFlip = thumbImg && _isCardVisible(sourceCard) && !_prefersReducedMotion();
-
-    if (canFlip) {
-      const firstRect = thumbImg.getBoundingClientRect();
-      const cardRadius = getComputedStyle(sourceCard).borderRadius || '16px';
-
-      // Keep modal invisible during the FLIP; suppress its own CSS transition
-      dom.modal.style.transition = 'none';
-      dom.modal.style.opacity = '0';
-      dom.modal.style.transform = 'translateY(0)';
-      dom.modal.classList.add('flip-animating');
-      dom.modalOverlay.classList.add('active');
-      document.body.style.overflow = 'hidden';
-
-      const clone = _createFlipClone(
-        thumbImg.src || thumbImg.dataset.src || 'img/placeholder.svg',
-        firstRect, cardRadius
-      );
-      _flipClone = clone;
-
-      // Force overlay + modal layout so flex centering is resolved (Safari needs this)
-      void dom.modalOverlay.offsetHeight;
-
-      // Double-rAF ensures Safari has fully resolved the flex layout before measuring
-      requestAnimationFrame(() => { requestAnimationFrame(() => {
-        const modalImgContainer = dom.modal.querySelector('.modal-image-container');
-        const modalImg = modalImgContainer.querySelector('.cluster-slide img, :scope > img');
-        const lastRect = modalImgContainer.getBoundingClientRect();
-        // Fall back to thumbnail aspect ratio if modal image hasn't loaded yet
-        let targetHeight;
-        if (modalImg && modalImg.naturalWidth && modalImg.naturalHeight) {
-          targetHeight = lastRect.width * (modalImg.naturalHeight / modalImg.naturalWidth);
-        } else if (thumbImg.naturalWidth && thumbImg.naturalHeight) {
-          targetHeight = lastRect.width * (thumbImg.naturalHeight / thumbImg.naturalWidth);
-        } else {
-          targetHeight = lastRect.width * 0.75; // 4:3 fallback
-        }
-
-        clone.style.top = lastRect.top + 'px';
-        clone.style.left = lastRect.left + 'px';
-        clone.style.width = lastRect.width + 'px';
-        clone.style.height = targetHeight + 'px';
-        clone.style.borderRadius = '16px 16px 0 0';
-
-        let cleaned = false;
-        const cleanup = () => {
-          if (cleaned || generation !== _modalGeneration) { clone.remove(); return; }
-          cleaned = true;
-          dom.modal.style.transition = 'none';
-          dom.modal.style.opacity = '1';
-          dom.modal.style.transform = 'translateY(0)';
-          void dom.modal.offsetHeight; // paint opacity:1 before removing clone
-          clone.remove();
-          if (_flipClone === clone) _flipClone = null;
-          requestAnimationFrame(() => {
-            dom.modal.style.transition = '';
-            dom.modal.style.opacity = '';
-            dom.modal.style.transform = '';
-            dom.modal.classList.remove('flip-animating');
-          });
-        };
-        clone.addEventListener('transitionend', function onEnd(e) {
-          if (e.propertyName !== 'top' && e.propertyName !== 'width') return;
-          clone.removeEventListener('transitionend', onEnd);
-          cleanup();
-        }, { once: false });
-        setTimeout(cleanup, 600);
-      }); });
-    } else {
-      dom.modalOverlay.classList.add('active');
-      document.body.style.overflow = 'hidden';
-    }
+    dom.modalOverlay.classList.add('active');
+    animateDetail(thumb, true);
 
     TripMap.highlightMarker(cam.id);
     TripMap.panTo(cam.lat, cam.lon);
@@ -2255,10 +2265,9 @@ const App = (() => {
   }
 
   // Build the modal image area — single image or carousel with dots/arrows
-  function _buildModalImageContent() {
+  function _buildModalImageContent(thumb) {
     const container = dom.modal.querySelector('.modal-image-container');
-    // Clear previous content
-    container.innerHTML = '';
+    container.classList.remove('loading-slide');
 
     if (_modalCluster) {
       const cams = _modalCluster.cameras;
@@ -2282,130 +2291,32 @@ const App = (() => {
           <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18l6-6-6-6"/></svg>
         </button>
         <div class="cluster-dots">${dotsHtml}</div>
-        <div class="modal-loading" id="modalLoading"><div class="spinner"></div></div>
       `;
 
-      // Wire up carousel controls
-      const track = container.querySelector('.cluster-track');
-      const dots = container.querySelectorAll('.cluster-dot');
-      const prevBtn = container.querySelector('.cluster-arrow-prev');
-      const nextBtn = container.querySelector('.cluster-arrow-next');
-
-      function goToPage(page) {
-        if (page < 0 || page >= cams.length) return;
+      const generation = _modalGeneration;
+      initCarousel(container, cams, _modalClusterPage, page => {
         _modalClusterPage = page;
-        track.style.transform = `translateX(-${page * 100}%)`;
-        dots.forEach((d, i) => d.classList.toggle('active', i === page));
-        prevBtn.style.display = page === 0 ? 'none' : '';
-        nextBtn.style.display = page === cams.length - 1 ? 'none' : '';
-        // Update state
         currentModalCamera = cams[page];
-        _showModalImage(container);
+        syncSourceCard(currentModalCamera);
         dom.modalName.textContent = cams[page].name;
         _replaceCameraHash(cams[page].id);
         TripMap.highlightMarker(cams[page].id);
         TripMap.panTo(cams[page].lat, cams[page].lon);
-      }
-
-      prevBtn.addEventListener('click', () => goToPage(_modalClusterPage - 1));
-      nextBtn.addEventListener('click', () => goToPage(_modalClusterPage + 1));
-      dots.forEach(dot => dot.addEventListener('click', () => goToPage(parseInt(dot.dataset.idx))));
-
-      // Touch swipe on modal carousel
-      let touchStartX = 0, touchStartY = 0, swiping = false;
-      track.addEventListener('touchstart', (e) => { touchStartX = e.touches[0].clientX; touchStartY = e.touches[0].clientY; swiping = false; }, { passive: true });
-      track.addEventListener('touchmove', (e) => {
-        const dx = e.touches[0].clientX - touchStartX;
-        const dy = e.touches[0].clientY - touchStartY;
-        if (!swiping && Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > 10) swiping = true;
-        if (swiping) e.preventDefault();
-      }, { passive: false });
-      track.addEventListener('touchend', (e) => {
-        if (!swiping) return;
-        const dx = e.changedTouches[0].clientX - touchStartX;
-        if (dx < -40) goToPage(_modalClusterPage + 1);
-        else if (dx > 40) goToPage(_modalClusterPage - 1);
-      }, { passive: true });
-
-      // Trackpad two-finger horizontal swipe
-      // Page once per gesture, then lock until inertia dies.
-      // Uses idle-based unlock (300ms) so deliberate back-and-forth swiping feels snappy.
-      let wheelAccumX = 0;
-      let wheelLocked = false;
-      let wheelIdleTimer = null;
-
-      container.addEventListener('wheel', (e) => {
-        if (Math.abs(e.deltaX) <= Math.abs(e.deltaY)) return;
-        e.preventDefault();
-        e.stopPropagation();
-
-        // Every event resets the idle timer; unlock after 300ms of silence
-        clearTimeout(wheelIdleTimer);
-        wheelIdleTimer = setTimeout(() => { wheelAccumX = 0; wheelLocked = false; }, 300);
-
-        if (wheelLocked) return;
-
-        wheelAccumX += e.deltaX;
-
-        if (Math.abs(wheelAccumX) >= 60) {
-          const dir = wheelAccumX > 0 ? 1 : -1;
-          const targetPage = _modalClusterPage + dir;
-
-          // Lock immediately — all subsequent inertia events are ignored
-          wheelAccumX = 0;
-          wheelLocked = true;
-
-          if (targetPage < 0 || targetPage >= cams.length) {
-            const rubberPx = dir * -30;
-            track.style.transition = 'none';
-            track.style.transform = `translateX(calc(-${_modalClusterPage * 100}% + ${rubberPx}px))`;
-            requestAnimationFrame(() => {
-              track.style.transition = 'transform 0.35s var(--spring-bounce)';
-              track.style.transform = `translateX(-${_modalClusterPage * 100}%)`;
-            });
-          } else {
-            goToPage(targetPage);
-          }
-        }
-      }, { passive: false });
-
+      }, () => generation === _modalGeneration);
     } else {
       // Single camera — just an image
       const cam = currentModalCamera;
       container.innerHTML = `
-        <img id="modalImage" data-camera-id="${_esc(cam.id)}" alt="${_esc(cam.name)}" data-src="${_esc(cacheBustUrl(cam.imageUrl || 'img/placeholder.svg'))}">
-        <div class="modal-loading" id="modalLoading"><div class="spinner"></div></div>
+        <img id="modalImage" data-camera-id="${_esc(cam.id)}" alt="${_esc(cam.name)}" data-src="${_esc(cam.imageUrl || 'img/placeholder.svg')}">
       `;
     }
 
-    _showModalImage(container);
-  }
-
-  function _showModalImage(container, force = false) {
-    clearTimeout(_modalImageTimer);
-    const imgs = container.querySelectorAll('img');
-    const img = imgs[_modalCluster ? _modalClusterPage : 0];
-    const loading = container.querySelector('.modal-loading');
-    if (!img) return;
-    const stop = () => { clearTimeout(_modalImageTimer); loading?.classList.remove('active'); };
-    img.onload = stop;
-    img.onerror = () => {
-      stop();
-      img.onerror = null;
-      img.src = 'img/placeholder.svg';
-      img.alt = `${currentModalCamera?.name || 'Camera'} — image unavailable`;
-    };
-    if (img.dataset.src || force) {
-      const url = new URL(cacheBustUrl(img.dataset.src || currentModalCamera.imageUrl), window.location.href);
-      if (force) { url.searchParams.set('_t', String(Date.now())); url.searchParams.set('_fresh', '1'); }
-      loading?.classList.add('active');
-      img.dataset.originalSrc = url.href;
-      if (typeof CameraTimeline === 'undefined' || !CameraTimeline.show(img, url.href, currentModalCamera?.id, true)) img.src = url.href;
-      else stop();
-      img.removeAttribute('data-src');
-    } else if (!img.complete) loading?.classList.add('active');
-    if (img.complete && img.naturalWidth) stop();
-    else _modalImageTimer = setTimeout(() => img.onerror?.(), 12000);
+    const img = container.querySelectorAll('img')[_modalClusterPage];
+    loadCameraImage(img, false, thumb);
+    const version = _modalGeneration;
+    prepareSlide(img, container).then(() => {
+      if (version === _modalGeneration) container.classList.remove('loading-slide');
+    });
   }
 
   function closeModal() {
@@ -2414,68 +2325,18 @@ const App = (() => {
     _clearCameraHash();
   }
 
-  // Visual close with reverse FLIP animation (also used by popstate)
   function _closeModalVisual() {
     if (!dom.modalOverlay.classList.contains('active')) return;
-    const generation = ++_modalGeneration;
-    clearTimeout(_modalImageTimer);
+    ++_modalGeneration;
     clearInterval(_modalRefreshTimer);
-
-    const sourceCard = _modalSourceCardEl;
-    const thumbImg = _getCardThumbImg(sourceCard);
-    const canFlip = thumbImg && _isCardVisible(sourceCard) && !_prefersReducedMotion();
-
-    if (canFlip) {
-      // Measure positions while modal is still visible
-      const modalImgContainer = dom.modal.querySelector('.modal-image-container');
-      const visibleImg = modalImgContainer.querySelector('.cluster-slide img, :scope > img');
-      const modalRect = modalImgContainer.getBoundingClientRect();
-      const cardRect = thumbImg.getBoundingClientRect();
-      const cardRadius = getComputedStyle(sourceCard).borderRadius || '16px';
-
-      const clone = _createFlipClone(
-        (visibleImg && visibleImg.src) || 'img/placeholder.svg',
-        modalRect, '16px 16px 0 0'
-      );
-
-      // NOW hide the modal (clone is covering the image so it's seamless)
-      dom.modal.style.opacity = '0';
-      // Start fading the overlay backdrop (CSS transition handles the fade)
-      dom.modalOverlay.classList.remove('active');
-
-      // Animate clone from modal position → card position
-      requestAnimationFrame(() => {
-        clone.style.top = cardRect.top + 'px';
-        clone.style.left = cardRect.left + 'px';
-        clone.style.width = cardRect.width + 'px';
-        clone.style.height = cardRect.height + 'px';
-        clone.style.borderRadius = cardRadius;
-      });
-
-      // Clean up after animation completes
-      let cleaned = false;
-      const done = () => {
-        if (cleaned) return;
-        cleaned = true;
-        clone.remove();
-        if (generation === _modalGeneration) _resetModalState();
-      };
-      clone.addEventListener('transitionend', (e) => {
-        if (e.propertyName === 'top' || e.propertyName === 'width') done();
-      });
-      setTimeout(done, 600);
+    if (_modalAnimation) {
+      // A quick dismissal should continue from the current animation frame.
+      _modalAnimation.reverse();
     } else {
-      // No FLIP — just fade out
-      dom.modalOverlay.classList.remove('active');
-      _resetModalState();
+      animateDetail(syncSourceCard(currentModalCamera), false);
     }
-  }
-
-  function _resetModalState() {
-    dom.modal.style.transition = '';
-    dom.modal.style.opacity = '';
-    dom.modal.style.transform = '';
-    document.body.style.overflow = '';
+    dom.modalOverlay.classList.toggle('closing', !!_modalAnimation);
+    dom.modalOverlay.classList.remove('active');
     currentModalCamera = null;
     _modalSourceCardEl = null;
   }
@@ -2534,9 +2395,7 @@ const App = (() => {
     const cluster = clusterIdx !== undefined ? filteredClusters[clusterIdx] : null;
     const sourceCard = _findSourceCard(cam.id);
 
-    _modalOpenedViaHistory = true;
     openModal(cam, cluster, sourceCard);
-    _modalOpenedViaHistory = false;
   }
 
 
@@ -2548,7 +2407,11 @@ const App = (() => {
   let _applyingUpdate = false;
 
   function updateOnlineStatus() {
-    const sources = [..._cameraSources.values()];
+    // The first publication may be a bundled or expired catalog. Only
+    // evaluate it as a fallback after its regional refresh has settled.
+    const sources = [..._cameraSources]
+      .filter(([region]) => !_routeLoad?.loading.has(region))
+      .map(([, result]) => result);
     const notice = navigator.onLine === false ? 'offline'
       : _savedImageAt || sources.some(r => r.stale && r.data?.length) ? 'saved'
       : sources.some(r => r.error || r.stale) ? 'unavailable' : '';
@@ -2598,7 +2461,7 @@ const App = (() => {
       const rect = card.getBoundingClientRect();
       if (rect.bottom > bounds.top && rect.top < bottom) {
         const slides = card.querySelectorAll('.cluster-slide');
-        loadListImage(slides.length ? slides[Number(card.dataset.page) || 0].querySelector('img') : card.querySelector('img'), true);
+        loadCameraImage(slides.length ? slides[Number(card.dataset.page) || 0].querySelector('img') : card.querySelector('img'), true);
       }
     }
     updateOnlineStatus();

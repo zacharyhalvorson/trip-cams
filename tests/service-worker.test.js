@@ -189,3 +189,12 @@ test('weather timestamps use their own cache instead of displacing camera data',
   await f.caches.open('tripcams-weather-v2');const jobs=[];f.events.activate[0]({waitUntil:p=>jobs.push(p)});await Promise.all(jobs);
   assert.ok((await f.caches.keys()).includes('tripcams-weather-v2'));
 });
+
+test('a cancelled image refresh does not report a camera outage', async () => {
+  const f = fixture();
+  const url = 'https://cams.test/a.jpg';
+  await f.get(url);
+  f.advance(10 * 60 * 1000);
+  await assert.rejects(f.get(url, { signal: AbortSignal.abort() }), { name: 'AbortError' });
+  assert.equal(f.messages.length, 0);
+});

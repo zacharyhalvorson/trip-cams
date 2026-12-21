@@ -24,18 +24,19 @@ function fixture(fetcher){
   vm.runInContext(fs.readFileSync(require.resolve('../js/camera-timeline.js'),'utf8')+'\nthis.camera=CameraTimeline;',ctx);ctx.camera.init();
   return{ctx,img,writes,labels,get label(){return label;},emit:detail=>events['tripcams:weather-time']({detail}),flush:async()=>{for(let i=0;i<8;i++)await new Promise(r=>setImmediate(r));}};
 }
-test('forecast holds one latest source while future ticks advance, then restores normal cameras',async()=>{
+test('forecast leaves live images unlabelled and allows normal refreshes',async()=>{
   const f=fixture(()=>assert.fail('forecast must not fetch replay'));
   f.emit({enabled:true,forecast:true,time:Date.now()});f.emit({enabled:true,forecast:true,time:Date.now()+60000});
-  assert.equal(f.writes.length,0);assert.equal(f.label.textContent,'Latest · Held for forecast');
-  f.emit({enabled:false});assert.equal(f.label,null);
+  assert.equal(f.writes.length,0);assert.equal(f.label,null);
+  f.ctx.camera.show(f.img,'new.jpg','bc-56',true);
+  f.emit({enabled:false});assert.equal(f.label,null);assert.equal(f.img.src,'new.jpg');
 });
 test('late provider replay cannot replace a camera that has moved into forecast time',async()=>{
   let resolve;const f=fixture(()=>new Promise(r=>resolve=r));
   f.emit({enabled:true,forecast:false,time:Date.parse('2026-12-04T18:25Z')});
   f.emit({enabled:true,forecast:true,time:Date.parse('2026-12-04T19:25Z')});
   resolve({ok:true,json:async()=>['20261204182000']});await f.flush();
-  assert.equal(f.img.src,'live.jpg');assert.equal(f.label.textContent,'Latest · Held for forecast');
+  assert.equal(f.img.src,'live.jpg');assert.equal(f.label,null);
 });
 test('published replay uses the selected capture URL; unsupported cameras remain labeled Latest',async()=>{
   const f=fixture(async()=>({ok:true,json:async()=>['20261204182000']}));

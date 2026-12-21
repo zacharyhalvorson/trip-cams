@@ -1,5 +1,5 @@
 /* Trip Cams: versioned app shell plus bounded runtime caches. */
-const CACHE_NAME = 'tripcams-v64';
+const CACHE_NAME = 'tripcams-v65';
 const STATIC_ASSETS = [
   './', 'index.html', 'css/styles.css', 'js/app.js', 'js/viewport.js', 'js/api.js',
   'js/cameras.js', 'js/map.js', 'js/basemap.js', 'js/status-bar.js', 'js/scroll-follow.js', 'js/weather.js', 'js/weather-palette.js', 'js/camera-timeline.js', 'data/route.json', 'data/region-bounds.json',
@@ -177,6 +177,7 @@ async function cachedMedia(request, name, ttl, background, clientId) {
     background(saveRuntime(name, key, response));
     return response;
   } catch {
+    if (request.signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
     if (saved) {
       if (name === IMAGE_CACHE) background(reportSavedImage(clientId, at));
       return saved;
