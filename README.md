@@ -115,6 +115,8 @@ Valid dry forecasts stay clear. These are not road-ice or precipitation-type pre
 
 The local day, clock and progress bar move at a steady rate through Now. Playback uses
 the closest loaded radar image through Now and the closest loaded forecast after it.
+If playback catches up to a download, it waits at Now or the last loaded forecast
+and resumes automatically. If all forecasts fail, observed radar continues to loop.
 Camera replay follows the actual image timestamp. Scrubbing pauses the clock at the
 selected time. Failed updates keep the previous image. Viewed weather has a separate
 80-image/12 MiB cache. A per-browser 80-tile/minute budget stays below RainViewer's public

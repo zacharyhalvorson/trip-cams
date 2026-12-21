@@ -105,12 +105,98 @@ function fixture(overrides={},origin=Date.parse('2026-12-04T17:00Z')) {
     run(ms){const found=[...timers].find(([,v])=>v.ms===ms);assert.ok(found,'timer '+ms);timers.delete(found[0]);found[1].fn();}};
 }
 
-test('enabling starts looping and paints radar without waiting for forecasts or coverage',async()=>{
-  const f=fixture({forecast:()=>new Promise(()=>{}),coverage:()=>new Promise(()=>{})});
+test('radar starts immediately, waits at Now for metadata, then plays the forecast',async()=>{
+  let resolve;
+  const f=fixture({forecast:()=>new Promise(r=>resolve=r),coverage:()=>new Promise(()=>{})});
   assert.equal(f.overlays.length,0);f.click('weatherToggle');await f.flush();
   assert.equal(f.e('weatherPlay').attrs['aria-pressed'],'true');assert.equal(f.e('weatherPanel').dataset.phase,'observed');
-  assert.equal(f.emitted.at(-1).time,f.frames.at(-1).time);f.animate(1100);await f.flush();assert.equal(f.emitted.at(-1).time,f.frames[0].time);
+  const now=Date.parse('2026-12-04T17:00Z'),slider=f.e('weatherTime');
+  assert.equal(f.emitted.at(-1).time,f.frames.at(-1).time);
+  f.animate(1100);await f.flush();f.animate(25000);
+  assert.equal(Number(slider.value),now);
+  assert.match(f.e('weatherStatus').textContent,/Loading forecast/);
+  assert.equal(f.animationFrames.size,0);
+  resolve([{time:now+600000,mode:'hour',key:'future'}]);await f.flush();
+  f.animate(100);await f.flush();
+  assert.equal(Number(slider.value),now+60000);
+  assert.equal(f.emitted.at(-1).forecast,true);
+  assert.equal(f.e('weatherStatus').textContent,'');
   f.click('weatherToggle');assert.equal(f.urls.size,0);assert.ok(f.overlays.every(o=>o.removed));assert.equal(f.emitted.at(-1).enabled,false);
+});
+for(const range of [1,12])test(range+'h waits at each download boundary and loops only after the forecast',async()=>{
+  const waiting=new Map();
+  const f=fixture({asset:async(frame,area)=>{
+    if(frame.mode!=='radar')await new Promise(resolve=>waiting.set(frame.key,resolve));
+    return {blob:new Blob(['png']),bounds:area.bounds};
+  }});
+  f.click('weatherToggle');await f.flush();
+  if(range===12){f.click('weatherRange12');await f.flush();}
+  const slider=f.e('weatherTime'),now=Date.parse('2026-12-04T17:00Z');
+  f.animate(1200);await f.flush();
+  assert.equal(Number(slider.value),now);
+  const step=range===1?600000:3600000;
+  for(let i=1;i<=3;i++){
+    assert.equal(f.animationFrames.size,0);
+    f.animate(8000);
+    waiting.get('f'+range+i)();await f.flush();
+    f.animate(800);await f.flush();
+    assert.equal(f.emitted.at(-1).time,now+i*step);
+    assert.equal(f.emitted.at(-1).forecast,true);
+    assert.equal(f.e('weatherStatus').textContent,'');
+    f.animate(250);await f.flush();
+    if(i<3)assert.equal(Number(slider.value),now+i*step);
+  }
+  assert.equal(Number(slider.value),Number(slider.min));
+  assert.equal(f.emitted.at(-1).forecast,false);
+  f.click('weatherToggle');
+});
+test('a slow intermediate image cannot hold the loop after the last forecast is ready',async()=>{
+  let resolve;
+  const gate=new Promise(r=>resolve=r);
+  const f=fixture({asset:async(frame,area)=>{
+    if(frame.key==='f12')await gate;
+    return {blob:new Blob(['png']),bounds:area.bounds};
+  }});
+  f.click('weatherToggle');await f.flush();
+  f.animate(3800);await f.flush();
+  assert.equal(f.emitted.at(-1).time,Date.parse('2026-12-04T17:30Z'));
+  f.animate(300);await f.flush();
+  assert.equal(f.emitted.at(-1).forecast,false);
+  assert.equal(f.e('weatherStatus').textContent,'');
+  resolve();await f.flush();
+  assert.equal(f.emitted.at(-1).forecast,false);
+  f.click('weatherToggle');
+});
+test('pausing at the loading boundary keeps the timeline at Now after forecast images arrive',async()=>{
+  let resolve;
+  const gate=new Promise(r=>resolve=r);
+  const f=fixture({asset:async(frame,area)=>{
+    if(frame.mode!=='radar')await gate;
+    return {blob:new Blob(['png']),bounds:area.bounds};
+  }});
+  f.click('weatherToggle');await f.flush();f.animate(1100);
+  f.click('weatherPlay');resolve();await f.flush();f.animate(500);
+  assert.equal(f.animationFrames.size,0);
+  assert.equal(f.e('weatherStatus').textContent,'');
+  assert.equal(Number(f.e('weatherTime').value),Date.parse('2026-12-04T17:00Z'));
+  f.click('weatherPlay');f.animate(500);await f.flush();
+  assert.equal(f.emitted.at(-1).forecast,true);
+  f.click('weatherToggle');
+});
+test('when all forecast downloads fail, the player returns to radar and can retry',async()=>{
+  let resolve,offline=true;
+  const gate=new Promise(r=>resolve=r);
+  const f=fixture({asset:async(frame,area)=>{
+    if(frame.mode!=='radar'&&offline){await gate;throw new Error('busy');}
+    return {blob:new Blob(['png']),bounds:area.bounds};
+  }});
+  f.click('weatherToggle');await f.flush();f.animate(1100);
+  resolve();await f.flush();f.animate(100);await f.flush();
+  assert.equal(f.e('weatherStamp').textContent,'Radar only');
+  assert.equal(f.emitted.at(-1).time,f.frames[0].time);
+  offline=false;f.click('weatherNow');await f.flush();f.click('weatherPlay');f.animate(200);await f.flush();
+  assert.equal(f.emitted.at(-1).forecast,true);
+  f.click('weatherToggle');
 });
 test('a failed latest radar image and missing forecasts still allow observed playback',async()=>{
   const f=fixture({forecast:async()=>{throw new Error('offline');},asset:async(frame,area)=>{

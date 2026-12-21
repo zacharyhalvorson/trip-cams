@@ -366,7 +366,7 @@ const TripWeather = (() => {
     let session=null,viewController=null,resumePlaying=false,viewVersion=0,selectionVersion=0,pumpVersion=0,moveTimer=null,refresh=null,coverage=null;
     let started=0,first=true,forecastPending=false,forecastFailed=false,radarTask=null,forecastTask=null;
     const ready=new Map(),pending=new Map(),layers=[];
-    let available=[];
+    let available=[],forecastLoading=false,buffering=false;
     const active=()=>enabled&&!document.hidden;
     const clockFormat=new Intl.DateTimeFormat(undefined,{hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
     const weekday=new Intl.DateTimeFormat(undefined,{weekday:'long'});
@@ -417,8 +417,17 @@ const TripWeather = (() => {
       if(animation!==null)cancelAnimationFrame(animation);
       animation=null;
     }
+    function waitingForMoreForecast(){
+      // An earlier image can still be downloading after the final one is ready.
+      return forecastPending||(forecastLoading&&frames.at(-1)?.time>available.at(-1)?.time);
+    }
     function startClock(){
       if(!playing||!active()||!shown||available.length<2||animation!==null)return;
+      if(buffering){
+        if(waitingForMoreForecast()&&available.at(-1).time<=playhead)return;
+        buffering=false;
+        updateStatus();
+      }
       lastTick=performance.now();
       animation=requestAnimationFrame(tick);
     }
@@ -426,7 +435,10 @@ const TripWeather = (() => {
       playing=value;
       updatePlay();
       if(value)startClock();
-      else stopClock();
+      else{
+        stopClock();
+        if(buffering){buffering=false;updateStatus();}
+      }
     }
 
     function paintTicks(start,end){
@@ -455,7 +467,7 @@ const TripWeather = (() => {
     }
     function updateFrames(){
       // Keep the whole scale anchored when late metadata arrives during a drag.
-      if(requestedTime===null||!nowTime)nowTime=Date.now();
+      if((requestedTime===null&&!buffering)||!nowTime)nowTime=Date.now();
       frames=timeline(radar,forecast,range,nowTime);
       updateAvailable();
       const start=nowTime-(range===1?60:120)*MINUTE,end=nowTime+range*60*MINUTE;
@@ -483,9 +495,14 @@ const TripWeather = (() => {
         const end=last.mode==='radar'?nowTime:last.time;
         const minutesPerSecond=range===1?10:60;
         const next=playhead+elapsed*minutesPerSecond*MINUTE/1000;
-        setTime(next>end||next<start?start:next);
+        // A download boundary isn't the end of the loop. Stop scheduling
+        // frames until another forecast arrives or the provider finishes.
+        buffering=next>end&&waitingForMoreForecast();
+        if(buffering)setTime(Math.max(playhead,end));
+        else setTime(next>end||next<start?start:next);
         const frame=frameAt(available,playhead);
         if(frame&&frame.key!==(displaying??shown)?.key)display(frame);
+        if(buffering){updateStatus();return;}
       }
       animation=requestAnimationFrame(tick);
     }
@@ -504,7 +521,7 @@ const TripWeather = (() => {
     }
     function updateStatus(){
       readout.hidden=!shown;
-      status.textContent=forecastFailed&&requestedTime>nowTime?'Forecast unavailable':'';
+      status.textContent=buffering?'Loading forecast…':forecastFailed&&requestedTime>nowTime?'Forecast unavailable':'';
       stamp.textContent=shown?.mode!=='radar'?'Forecast':forecastFailed?'Radar only':'Precipitation';
     }
 
@@ -574,19 +591,35 @@ const TripWeather = (() => {
     }
     async function pump(){
       const v=viewVersion,p=++pumpVersion;
-      // Only frames intended for this visible animation are requested, one
-      // observed and one forecast frame at a time. Ready frames loop while slower forecasts load.
+      // Keep radar independent. Two workers share the chronological forecast
+      // queue so the next image can load while the first one is rendering.
+      const future=frames.filter(f=>f.mode!=='radar');
+      forecastLoading=future.length>0;
       const walk=async list=>{
         for(const frame of list){
           if(!active()||v!==viewVersion||p!==pumpVersion)return;
           try{
-            await asset(frame);
+            await asset(frame,frame===future[0]?'auto':'low');
             // A failed latest observation must not strand the player.
             if(frame.mode==='radar'&&!shown&&!displaying&&playing&&v===viewVersion&&p===pumpVersion)await display(frame);
           }catch{if(!active()||v!==viewVersion)return;}
         }
       };
-      await Promise.all([walk(frames.filter(f=>f.mode==='radar')),walk(frames.filter(f=>f.mode!=='radar'))]);
+      const queue=future.values();
+      const observations=walk(frames.filter(f=>f.mode==='radar'));
+      await Promise.all([walk(queue),walk(queue)]);
+      if(active()&&v===viewVersion&&p===pumpVersion){
+        forecastLoading=false;
+        if(future.length){
+          const failed=!available.some(f=>f.mode!=='radar');
+          if(failed!==forecastFailed){
+            forecastFailed=failed;
+            if(shown)updateStatus();
+          }
+        }
+        startClock();
+      }
+      await observations;
     }
 
     async function loadForecast(){
@@ -595,11 +628,14 @@ const TripWeather = (() => {
       try {
         const result=await (forecastTask||=loader.forecast(range,session.signal));
         if(!active()||localSession!==session||selectedRange!==range)return;
-        forecast=result;updateFrames();pump();if(requestedTime>nowTime)display(frameAt(frames,requestedTime));
+        forecast=result;updateFrames();
+        forecastFailed=!frames.some(f=>f.mode!=='radar');
+        pump();if(requestedTime>nowTime)display(frameAt(frames,requestedTime));
       }catch{if(active()&&localSession===session&&selectedRange===range)forecastFailed=true;}
       finally{
         if(localSession===session&&selectedRange===range){
           forecastPending=false;
+          startClock();
           if(shown&&!(requestedTime>nowTime&&!forecastFailed))updateStatus();
         }
       }
@@ -629,13 +665,13 @@ const TripWeather = (() => {
       viewController?.abort();viewController=new AbortController();
       if(coverage){coverage.layer.remove();URL.revokeObjectURL(coverage.url);coverage=null;}
       displaying=null;area=next;viewVersion++;selectionVersion++;pumpVersion++;
-      stopClock();available=[];ready.clear();pending.clear();
+      stopClock();buffering=forecastLoading=false;available=[];ready.clear();pending.clear();
       loadRadar();
     }
     function armRefresh(){clearInterval(refresh);refresh=setInterval(()=>{if(active()){radarTask=forecastTask=null;loadRadar();loadForecast();}},5*MINUTE);}
     function disable(){
       stopClock();requestedTime=playhead=displaying=null;session?.abort();viewController?.abort();pumpVersion++;viewVersion++;selectionVersion++;clearTimeout(moveTimer);clearInterval(refresh);
-      available=[];ready.clear();pending.clear();shown=null;radarTask=forecastTask=null;
+      buffering=forecastLoading=false;available=[];ready.clear();pending.clear();shown=null;radarTask=forecastTask=null;
       while(layers.length)releaseLayer(layers.pop());
       coverage?.layer.remove();if(coverage)URL.revokeObjectURL(coverage.url);coverage=null;area=null;
       hatching.clear();closeInfo();emit();
@@ -651,7 +687,7 @@ const TripWeather = (() => {
     });
     rangeButtons.forEach((button,i)=>button.addEventListener('click',()=>{
       range=i===0?1:12;rangeButtons.forEach((b,j)=>b.setAttribute('aria-pressed',String(i===j)));
-      requestedTime=null;forecast=[];forecastTask=null;
+      requestedTime=null;buffering=forecastLoading=false;forecast=[];forecastTask=null;
       updateFrames();
       setTime(radar.at(-1)?.time??nowTime);
       setPlaying(true);
