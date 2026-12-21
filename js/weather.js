@@ -330,12 +330,13 @@ const TripWeather = (() => {
       element.style.maskPosition=element.style.webkitMaskPosition=`${nw.x}px ${nw.y}px`;
     }
     function clear(){element?.remove();element=null;bounds=null;if(url)URL.revokeObjectURL(url);url=null;}
-    function show(image){
+    function show(image,fadeIn=0){
       clear();if(!image?.maskBlob||!map.getContainer)return;
       url=URL.createObjectURL(image.maskBlob);bounds=image.bounds;
       element=document.createElement('div');element.className='weather-forecast-hatching';element.setAttribute('aria-hidden','true');
       element.style.maskImage=element.style.webkitMaskImage=`url("${url}")`;
       map.getContainer().appendChild(element);position();
+      if(fadeIn)element.animate?.([{opacity:0},{opacity:1}],fadeIn);
     }
     map.on('move zoom resize',position);
     return {show,clear};
@@ -343,7 +344,7 @@ const TripWeather = (() => {
   function init(map,options={}) {
     const el=id=>document.getElementById(id);
     const button=el('weatherToggle'),panel=el('weatherPanel'),slider=el('weatherTime'),stamp=el('weatherStamp'),status=el('weatherStatus');
-    const play=el('weatherPlay'),info=el('weatherInfo'),popover=el('weatherPopover'),credit=el('weatherCredit'),ticks=el('weatherTicks');
+    const play=el('weatherPlay'),info=el('weatherInfo'),popover=el('weatherPopover'),ticks=el('weatherTicks');
     const rangeButtons=[el('weatherRange1'),el('weatherRange12')];
     const hatching=forecastHatching(map),scrubber=el('weatherScrubber');
     const store=options.store||new Store();
@@ -361,13 +362,18 @@ const TripWeather = (() => {
       asset:async(frame,area,signal,priority)=>frame.mode==='radar'?radarAsset(frame,area,store,signal,false,priority):forecastAsset(frame,area,store,signal,priority),
       coverage:(frame,area,signal)=>radarAsset(frame,area,store,signal,true),
     };
-    let thumbAnimation=null,requestedTime=null,enabled=false,playing=false,range=1,radar=[],forecast=[],frames=[],shown=null,area=null;
-    let session=null,viewController=null,resumePlaying=false,viewVersion=0,selectionVersion=0,pumpVersion=0,timer=null,moveTimer=null,refresh=null,coverage=null;
+    let requestedTime=null,enabled=false,playing=false,range=1,radar=[],forecast=[],frames=[],shown=null,area=null;
+    let session=null,viewController=null,resumePlaying=false,viewVersion=0,selectionVersion=0,pumpVersion=0,moveTimer=null,refresh=null,coverage=null;
     let started=0,first=true,forecastPending=false,forecastFailed=false,radarTask=null,forecastTask=null;
     const ready=new Map(),pending=new Map(),layers=[];
-    const slow=()=>navigator.connection?.saveData||/(^|-)2g$/.test(navigator.connection?.effectiveType||'');
+    let available=[];
     const active=()=>enabled&&!document.hidden;
-    const label=time=>new Date(time).toLocaleTimeString([],{hour:'numeric',minute:'2-digit'});
+    const clockFormat=new Intl.DateTimeFormat(undefined,{hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
+    const weekday=new Intl.DateTimeFormat(undefined,{weekday:'long'});
+    const shortWeekday=new Intl.DateTimeFormat(undefined,{weekday:'short'});
+    const label=time=>clockFormat.format(time);
+    const readout=el('weatherReadout'),day=el('weatherDay'),shortDay=el('weatherShortDay'),clock=el('weatherClock');
+    let nowTime=0,playhead=null,animation=null,lastTick=0,displaying=null;
     const key=f=>area.key+'|'+f.key;
     function emit(frame=null){
       window.dispatchEvent(new CustomEvent('tripcams:weather-time',{detail:frame?{
@@ -386,64 +392,153 @@ const TripWeather = (() => {
     el('weatherInfoClose').addEventListener('click',()=>closeInfo(true));
     document.addEventListener('click',event=>{if(!popover.hidden&&!popover.contains(event.target)&&!info.contains(event.target))closeInfo();});
     document.addEventListener('keydown',event=>{if(event.key==='Escape'&&!popover.hidden)closeInfo(true);});
-    function updatePlay(){play.textContent=playing?'Ⅱ':'▶';play.setAttribute('aria-label',playing?'Pause weather animation':'Play weather animation');play.setAttribute('aria-pressed',String(playing));}
-    function stopThumb(){if(thumbAnimation!==null)cancelAnimationFrame(thumbAnimation);thumbAnimation=null;}
-    // Keep the thumb, fill and playback clock in sync in both ranges.
-    function frameDuration(){
-      if(range===12)return slow()?900:500;
-      return slow()?1800:1100;
+    function updatePlay(){
+      play.setAttribute('aria-label',playing?'Pause weather animation':'Play weather animation');
+      play.setAttribute('aria-pressed',String(playing));
     }
+
+    // The clock owns the selection. A ten-minute radar interval and an
+    // hourly model interval should take proportionally different times.
     function setTime(time){
-      slider.value=String(time);
-      const span=Number(slider.max)-Number(slider.min);
-      const fraction=span?(Number(slider.value)-Number(slider.min))/span:0;
+      const start=Number(slider.min),end=Number(slider.max);
+      const previous=playhead;
+      playhead=Math.max(start,Math.min(end,time));
+      slider.value=String(playhead);
+      const fraction=end>start?(playhead-start)/(end-start):0;
       scrubber.style.setProperty('--weather-progress',fraction*100+'%');
+      if(previous!==null&&Math.floor(previous/MINUTE)===Math.floor(playhead/MINUTE))return;
+      day.textContent=weekday.format(playhead);
+      shortDay.textContent=shortWeekday.format(playhead);
+      clock.textContent=label(playhead);
+      slider.setAttribute('aria-valuetext',day.textContent+' '+clock.textContent);
     }
-    function moveThumb(time,animate){
-      stopThumb();
-      const from=Number(slider.value);
-      if(!animate||time<=from){setTime(time);return;}
-      const start=performance.now(),duration=frameDuration();
-      const step=now=>{
-        const progress=Math.min(1,(now-start)/duration);
-        setTime(from+(time-from)*progress);
-        thumbAnimation=progress<1?requestAnimationFrame(step):null;
-      };
-      thumbAnimation=requestAnimationFrame(step);
+
+    function stopClock(){
+      if(animation!==null)cancelAnimationFrame(animation);
+      animation=null;
     }
-    function setPlaying(value){stopThumb();playing=value;updatePlay();clearTimeout(timer);if(value&&active())timer=setTimeout(tick,frameDuration());}
-    function updateFrames(){
-      const now=Date.now();frames=timeline(radar,forecast,range,now);
-      let start=frames.filter(f=>f.mode==='radar')[0]?.time||now-60*MINUTE,end=now+range*60*MINUTE;
-      // A metadata refresh must not shift the track under a paused selection.
-      if(requestedTime!==null&&Number(slider.max)>Number(slider.min)){start=Number(slider.min);end=Number(slider.max);}
-      slider.min=String(start);slider.max=String(end);slider.step='any';slider.disabled=!frames.length;play.disabled=!frames.length;
-      setTime(requestedTime??shown?.time??now);
-      const nowPosition=Math.max(0,Math.min(100,(now-start)/(end-start)*100));panel.style.setProperty('--weather-now',nowPosition+'%');
+    function startClock(){
+      if(!playing||!active()||!shown||available.length<2||animation!==null)return;
+      lastTick=performance.now();
+      animation=requestAnimationFrame(tick);
+    }
+    function setPlaying(value){
+      playing=value;
+      updatePlay();
+      if(value)startClock();
+      else stopClock();
+    }
+
+    function paintTicks(start,end){
       ticks.replaceChildren();
-      const values=range===1?[start,end]:[start,now+(end-now)/2,end];
-      for(const time of values){const tick=document.createElement('span');tick.textContent=label(time);tick.style.left=((time-start)/(end-start)*100)+'%';ticks.appendChild(tick);}
+      // Align labels to local half-hours or whole hours, leaving room for Now.
+      const interval=range===1?30:180;
+      const date=new Date(start);
+      const minutes=date.getHours()*60+date.getMinutes();
+      date.setHours(0,Math.ceil(minutes/interval)*interval,0,0);
+      // Labels are hidden in compact mode. Size for the expanded panel.
+      const width=panel.clientWidth?panel.clientWidth-32:scrubber.getBoundingClientRect().width;
+      const separation=38/Math.max(width,1);
+      for(let time=date.getTime();time<=end;time+=interval*MINUTE){
+        const position=(time-start)/(end-start);
+        if(position<0||Math.abs(time-nowTime)/(end-start)<separation)continue;
+        const tick=document.createElement('span');
+        tick.textContent=label(time);
+        tick.style.left=`clamp(16px, ${position*100}%, 100% - 16px)`;
+        ticks.appendChild(tick);
+      }
     }
+    function updateAvailable(){
+      available=frames.filter(frame=>ready.has(key(frame)));
+      if(available.length<2)stopClock();
+      else startClock();
+    }
+    function updateFrames(){
+      // Keep the whole scale anchored when late metadata arrives during a drag.
+      if(requestedTime===null||!nowTime)nowTime=Date.now();
+      frames=timeline(radar,forecast,range,nowTime);
+      updateAvailable();
+      const start=nowTime-(range===1?60:120)*MINUTE,end=nowTime+range*60*MINUTE;
+      slider.min=String(start);slider.max=String(end);slider.step='any';
+      slider.disabled=play.disabled=!frames.length;
+      setTime(requestedTime??playhead??nowTime);
+      panel.style.setProperty('--weather-now',(nowTime-start)/(end-start)*100+'%');
+      paintTicks(start,end);
+    }
+
+    function frameAt(list,time){
+      // Never switch to a model frame on the observed side of the Now mark.
+      const past=time<=nowTime;
+      return nearestFrame(list.filter(f=>(f.mode==='radar')===past),time);
+    }
+
+    function tick(timestamp){
+      animation=null;
+      if(!playing||!active()||!area)return;
+      const elapsed=Math.max(0,timestamp-lastTick);
+      lastTick=timestamp;
+      if(available.length>1){
+        const first=available[0],last=available.at(-1);
+        const start=first.mode==='radar'?Number(slider.min):nowTime;
+        const end=last.mode==='radar'?nowTime:last.time;
+        const minutesPerSecond=range===1?10:60;
+        const next=playhead+elapsed*minutesPerSecond*MINUTE/1000;
+        setTime(next>end||next<start?start:next);
+        const frame=frameAt(available,playhead);
+        if(frame&&frame.key!==(displaying??shown)?.key)display(frame);
+      }
+      animation=requestAnimationFrame(tick);
+    }
+
     async function asset(frame,priority='low'){
       const id=key(frame);if(ready.has(id))return ready.get(id);if(pending.has(id))return pending.get(id);
       const v=viewVersion,localArea=area,signal=viewController.signal;
       const promise=loader.asset(frame,localArea,signal,priority).then(value=>{
-        if(v===viewVersion&&!signal.aborted){ready.set(id,value);while(ready.size>30)ready.delete(ready.keys().next().value);}
+        if(v===viewVersion&&!signal.aborted){
+          ready.set(id,value);
+          while(ready.size>30)ready.delete(ready.keys().next().value);
+          updateAvailable();
+        }
         return value;
       }).finally(()=>{if(pending.get(id)===promise)pending.delete(id);});pending.set(id,promise);return promise;
     }
-    function updateStatus(frame){
-      const age=Math.max(0,Math.round((Date.now()-frame.time)/MINUTE));
-      status.textContent=label(frame.time);
-      const detail=document.createElement('span');
-      detail.className='weather-detail';
-      detail.textContent=(frame.mode==='radar'?` · ${age}m ago`:'')+(forecastPending?' · Forecast loading':forecastFailed?' · Forecast unavailable':'');
-      status.appendChild(detail);
+    function updateStatus(){
+      readout.hidden=!shown;
+      status.textContent=forecastFailed&&requestedTime>nowTime?'Forecast unavailable':'';
+      stamp.textContent=shown?.mode!=='radar'?'Forecast':forecastFailed?'Radar only':'Precipitation';
     }
-    async function display(frame,version=++selectionVersion){
+
+    function releaseLayer(item){
+      item.layer.remove();
+      URL.revokeObjectURL(item.url);
+    }
+    function showLayer(layer,url,crossingNow){
+      // Keep the outgoing image until the next one has decoded. Only the
+      // current and outgoing overlays may be visible during a transition.
+      while(layers.length>1)releaseLayer(layers.shift());
+      const old=layers[0];
+      layers.push({layer,url});
+      layer.setOpacity(.76);
+      if(!old)return 0;
+      const image=layer.getElement?.(),previous=old.layer.getElement?.();
+      const finish=()=>{
+        if(layers[0]===old)releaseLayer(layers.shift());
+      };
+      if(!playing||!image?.animate||!previous?.animate||window.matchMedia('(prefers-reduced-motion: reduce)').matches){
+        finish();
+        return 0;
+      }
+      const duration=crossingNow?300:range===1?240:130;
+      previous.animate([{opacity:.76},{opacity:0}],{duration,fill:'forwards'});
+      const fade=image.animate([{opacity:0},{opacity:.76}],duration);
+      fade.onfinish=fade.oncancel=finish;
+      return duration;
+    }
+    async function display(frame){
       if(!frame||!active())return;
-      const v=viewVersion,signal=viewController.signal,previous=shown;
-      if(!ready.has(key(frame)))status.textContent=shown?'Loading selected frame…': 'Loading precipitation…';
+      displaying=frame;
+      const version=++selectionVersion,v=viewVersion,signal=viewController.signal;
+      if(!ready.has(key(frame))&&!shown)status.textContent='Loading precipitation…';
       try {
         const image=await asset(frame,'auto');if(!active()||v!==viewVersion||version!==selectionVersion)return;
         const url=URL.createObjectURL(image.blob),layer=L.imageOverlay(url,image.bounds,{pane:'weather',opacity:0,interactive:false});
@@ -456,26 +551,26 @@ const TripWeather = (() => {
             signal.addEventListener('abort',abort,{once:true});layer.addTo(map);
           });
           if(!active()||v!==viewVersion||version!==selectionVersion)throw new Error('Superseded');
-          while(layers.length){const old=layers.pop();old.layer.remove();URL.revokeObjectURL(old.url);}
-          layers.push({layer,url});layer.setOpacity(.76);shown=frame;
-          hatching.show(frame.mode==='radar'?null:image);
+          const isRadar=frame.mode==='radar';
+          const crossingNow=shown&&(shown.mode==='radar')!==isRadar;
+          const duration=showLayer(layer,url,crossingNow);
+          if(coverage){
+            const opacity=isRadar ? .38 : 0;
+            coverage.layer.setOpacity(opacity);
+            if(duration&&crossingNow)coverage.layer.getElement()?.animate([{opacity:isRadar ? 0 : .38},{opacity}],duration);
+          }
+          hatching.show(isRadar?null:image,crossingNow?duration:0);
+          if(!shown&&requestedTime===null)setTime(frame.time);
+          shown=frame;
         } catch(error){layer.remove();URL.revokeObjectURL(url);throw error;}
-        if(coverage)coverage.layer.setOpacity(frame.mode==='radar'?.38:0);
-        stamp.textContent=frame.mode==='radar'?'Precipitation':'Forecast';
         panel.title=frame.reference?`ECCC forecast · Model run ${new Date(frame.reference).toLocaleString()}`:'RainViewer observed radar';
-        updateStatus(frame);
-        if(requestedTime===null)moveThumb(frame.time,playing&&!!previous);
-        slider.setAttribute('aria-valuetext',`${requestedTime===null?'':`Selected ${label(requestedTime)} · `}${frame.mode==='radar'?'Observed':'Forecast'} ${label(frame.time)}`);
+        updateStatus();
+        startClock();
         panel.dataset.phase=frame.mode==='radar'?'observed':'forecast';
         if(first){first=false;panel.dataset.firstFrameMs=String(Math.round(performance.now()-started));}
         emit(frame);
       }catch(error){if(active()&&v===viewVersion&&version===selectionVersion){console.warn('Weather frame unavailable:',error.message);status.textContent=shown?'Keeping last image · Retry with Now':'Precipitation unavailable · Tap Now to retry';}}
-    }
-    function tick(){
-      if(!playing||!active())return;
-      const available=frames.filter(f=>ready.has(key(f)));
-      if(available.length){const i=available.findIndex(f=>f.key===shown?.key);display(available[(i+1)%available.length]);}
-      timer=setTimeout(tick,frameDuration());
+      finally{if(version===selectionVersion)displaying=null;}
     }
     async function pump(){
       const v=viewVersion,p=++pumpVersion;
@@ -484,7 +579,11 @@ const TripWeather = (() => {
       const walk=async list=>{
         for(const frame of list){
           if(!active()||v!==viewVersion||p!==pumpVersion)return;
-          try{await asset(frame);}catch{if(!active()||v!==viewVersion)return;}
+          try{
+            await asset(frame);
+            // A failed latest observation must not strand the player.
+            if(frame.mode==='radar'&&!shown&&!displaying&&playing&&v===viewVersion&&p===pumpVersion)await display(frame);
+          }catch{if(!active()||v!==viewVersion)return;}
         }
       };
       await Promise.all([walk(frames.filter(f=>f.mode==='radar')),walk(frames.filter(f=>f.mode!=='radar'))]);
@@ -496,12 +595,12 @@ const TripWeather = (() => {
       try {
         const result=await (forecastTask||=loader.forecast(range,session.signal));
         if(!active()||localSession!==session||selectedRange!==range)return;
-        forecast=result;updateFrames();pump();if(requestedTime>Date.now())display(nearestFrame(frames,requestedTime));
+        forecast=result;updateFrames();pump();if(requestedTime>nowTime)display(frameAt(frames,requestedTime));
       }catch{if(active()&&localSession===session&&selectedRange===range)forecastFailed=true;}
       finally{
         if(localSession===session&&selectedRange===range){
           forecastPending=false;
-          if(shown&&!(requestedTime>Date.now()&&!forecastFailed))updateStatus(shown);
+          if(shown&&!(requestedTime>nowTime&&!forecastFailed))updateStatus();
         }
       }
     }
@@ -509,10 +608,14 @@ const TripWeather = (() => {
       const localSession=session,v=viewVersion,signal=viewController.signal;
       try {
         const result=await (radarTask||=loader.radar(session.signal));if(!active()||v!==viewVersion||localSession!==session)return;
-        radar=result;updateFrames();const initial=requestedTime!==null?nearestFrame(frames,requestedTime):shown?nearestFrame(frames,shown.time):radar.at(-1);await display(initial);pump();
+        radar=result;
+        updateFrames();
+        const initial=shown||requestedTime!==null?frameAt(frames,playhead):radar.at(-1);
+        await display(initial??radar.at(-1));
+        pump();
         // Coverage is useful context, but never blocks the first radar frame.
         const localArea=area;
-        if(loader.coverage&&!coverage)loader.coverage(initial,localArea,signal).then(image=>{
+        if(loader.coverage&&!coverage)loader.coverage(radar.at(-1),localArea,signal).then(image=>{
           if(!active()||signal.aborted||v!==viewVersion)return;
           coverage?.layer.remove();if(coverage)URL.revokeObjectURL(coverage.url);
           const url=URL.createObjectURL(image.blob),layer=L.imageOverlay(url,image.bounds,{pane:'weather',opacity:shown?.mode==='radar'?.38:0,interactive:false}).addTo(map);
@@ -525,15 +628,15 @@ const TripWeather = (() => {
       const next=radarArea(map);if(area?.key===next.key&&shown)return;
       viewController?.abort();viewController=new AbortController();
       if(coverage){coverage.layer.remove();URL.revokeObjectURL(coverage.url);coverage=null;}
-      area=next;viewVersion++;selectionVersion++;pumpVersion++;
-      ready.clear();pending.clear();
+      displaying=null;area=next;viewVersion++;selectionVersion++;pumpVersion++;
+      stopClock();available=[];ready.clear();pending.clear();
       loadRadar();
     }
     function armRefresh(){clearInterval(refresh);refresh=setInterval(()=>{if(active()){radarTask=forecastTask=null;loadRadar();loadForecast();}},5*MINUTE);}
     function disable(){
-      stopThumb();requestedTime=null;session?.abort();viewController?.abort();pumpVersion++;viewVersion++;selectionVersion++;clearTimeout(timer);clearTimeout(moveTimer);clearInterval(refresh);
-      ready.clear();pending.clear();shown=null;radarTask=forecastTask=null;
-      while(layers.length){const item=layers.pop();item.layer.remove();URL.revokeObjectURL(item.url);}
+      stopClock();requestedTime=playhead=displaying=null;session?.abort();viewController?.abort();pumpVersion++;viewVersion++;selectionVersion++;clearTimeout(moveTimer);clearInterval(refresh);
+      available=[];ready.clear();pending.clear();shown=null;radarTask=forecastTask=null;
+      while(layers.length)releaseLayer(layers.pop());
       coverage?.layer.remove();if(coverage)URL.revokeObjectURL(coverage.url);coverage=null;area=null;
       hatching.clear();closeInfo();emit();
     }
@@ -541,30 +644,42 @@ const TripWeather = (() => {
       enabled=!enabled;button.classList.toggle('active',enabled);button.setAttribute('aria-pressed',String(enabled));panel.hidden=!enabled;
       if(!enabled){disable();return;}
       session=new AbortController();started=performance.now();first=true;forecast=[];radar=[];
+      readout.hidden=true;status.textContent='Loading radar…';stamp.textContent='Precipitation';
+      panel.dataset.phase='observed';updateFrames();
       setPlaying(true);startView();loadForecast();
       armRefresh();
     });
     rangeButtons.forEach((button,i)=>button.addEventListener('click',()=>{
       range=i===0?1:12;rangeButtons.forEach((b,j)=>b.setAttribute('aria-pressed',String(i===j)));
-      requestedTime=null;forecast=[];forecastTask=null;updateFrames();setPlaying(true);if(radar.length)display(radar.at(-1));loadForecast();pump();
+      requestedTime=null;forecast=[];forecastTask=null;
+      updateFrames();
+      setTime(radar.at(-1)?.time??nowTime);
+      setPlaying(true);
+      if(radar.length)display(radar.at(-1));
+      loadForecast();pump();
     }));
-    play.addEventListener('click',()=>{requestedTime=null;setPlaying(!playing);});
+    play.addEventListener('click',()=>{
+      requestedTime=playing?playhead:null;
+      setPlaying(!playing);
+    });
     let dragPointer=null,seekKey=null;
     function seek(time){
       if(playing)setPlaying(false);
       setTime(time);
-      requestedTime=Number(slider.value);
-      if(requestedTime>Date.now()&&forecastPending&&!forecast.length){
+      requestedTime=playhead;
+      if(requestedTime>nowTime&&forecastPending&&!forecast.length){
         selectionVersion++;
-        seekKey=null;
+        displaying=null;seekKey=null;
         status.textContent='Loading forecast · Keeping last image';
         return;
       }
       // The handle tracks the finger continuously. Only change the map
       // when the nearest available observation or forecast changes.
-      const frame=nearestFrame(frames,requestedTime);
-      if(!frame)return;
-      slider.setAttribute('aria-valuetext',label(requestedTime));
+      const frame=frameAt(frames,requestedTime);
+      if(!frame){
+        status.textContent=requestedTime>nowTime?'Forecast unavailable':'Radar unavailable';
+        return;
+      }
       if(dragPointer!==null&&seekKey===frame.key)return;
       seekKey=frame.key;
       display(frame);
@@ -593,7 +708,15 @@ const TripWeather = (() => {
     scrubber.addEventListener('lostpointercapture',endDrag);
     // Preserve native keyboard and assistive technology adjustments.
     slider.addEventListener('input',()=>seek(Number(slider.value)));
-    el('weatherNow').addEventListener('click',()=>{requestedTime=null;setPlaying(false);if(radar.length)display(radar.at(-1));else{radarTask=null;loadRadar();}if(forecastFailed){forecastTask=null;loadForecast();}});
+    el('weatherNow').addEventListener('click',()=>{
+      setPlaying(false);
+      requestedTime=null;
+      updateFrames();
+      setTime(nowTime);
+      if(radar.length)display(radar.at(-1));
+      else{radarTask=null;loadRadar();}
+      if(forecastFailed){forecastTask=null;loadForecast();}
+    });
     map.on('moveend resize',()=>{if(!active())return;clearTimeout(moveTimer);moveTimer=setTimeout(startView,180);closeInfo();});
     document.addEventListener('visibilitychange',()=>{
       if(document.hidden){resumePlaying=playing;session?.abort();viewController?.abort();setPlaying(false);radarTask=forecastTask=null;pending.clear();}

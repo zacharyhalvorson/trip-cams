@@ -113,8 +113,10 @@ cold forecast renders can take tens of seconds. The proxy caches only validated 
 and applies a trusted shared intensity style. Gray areas may lack radar coverage. Diagonal hatching marks gaps in forecast data.
 Valid dry forecasts stay clear. These are not road-ice or precipitation-type predictions.
 
-Only ready frames play; scrubbing selects the nearest actual frame and pauses playback.
-Failed updates keep the previous image and its timestamp. Viewed weather has a separate
+The local day, clock and progress bar move at a steady rate through Now. Playback uses
+the closest loaded radar image through Now and the closest loaded forecast after it.
+Camera replay follows the actual image timestamp. Scrubbing pauses the clock at the
+selected time. Failed updates keep the previous image. Viewed weather has a separate
 80-image/12 MiB cache. A per-browser 80-tile/minute budget stays below RainViewer's public
 limit, and pans within the same snapped region reuse data. Hiding weather or the page
 cancels image work; a manually paused timeline stays paused after returning.

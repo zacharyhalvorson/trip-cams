@@ -75,9 +75,9 @@ test('cancelled weather requests do not start a network operation', async () => 
 });
 
 // Exercise the real timeline controller with deterministic provider boundaries.
-function fixture(overrides={}) {
+function fixture(overrides={},origin=Date.parse('2026-12-04T17:00Z')) {
   const elements=new Map(),events={},mapEvents={},timers=new Map(),overlays=[],urls=new Set(),emitted=[],animationFrames=new Map();
-  let timerID=0,urlID=0,now=Date.parse('2026-12-04T17:00Z');
+  let timerID=0,urlID=0,now=origin;
   const element=id=>{
     if(!elements.has(id))elements.set(id,{textContent:'',value:'0',hidden:true,dataset:{},style:{setProperty(k,v){this[k]=v;}},attrs:{},listeners:{},classList:{toggle(){}},
       setAttribute(k,v){this.attrs[k]=v;},addEventListener(k,v){this.listeners[k]=v;},replaceChildren(){},appendChild(){},contains(){return false;},focus(){},
@@ -109,8 +109,57 @@ test('enabling starts looping and paints radar without waiting for forecasts or 
   const f=fixture({forecast:()=>new Promise(()=>{}),coverage:()=>new Promise(()=>{})});
   assert.equal(f.overlays.length,0);f.click('weatherToggle');await f.flush();
   assert.equal(f.e('weatherPlay').attrs['aria-pressed'],'true');assert.equal(f.e('weatherPanel').dataset.phase,'observed');
-  assert.equal(f.emitted.at(-1).time,f.frames.at(-1).time);f.run(1100);await f.flush();assert.equal(f.emitted.at(-1).time,f.frames[0].time);
+  assert.equal(f.emitted.at(-1).time,f.frames.at(-1).time);f.animate(1100);await f.flush();assert.equal(f.emitted.at(-1).time,f.frames[0].time);
   f.click('weatherToggle');assert.equal(f.urls.size,0);assert.ok(f.overlays.every(o=>o.removed));assert.equal(f.emitted.at(-1).enabled,false);
+});
+test('a failed latest radar image and missing forecasts still allow observed playback',async()=>{
+  const f=fixture({forecast:async()=>{throw new Error('offline');},asset:async(frame,area)=>{
+    if(frame.key==='r4')throw new Error('missing latest frame');
+    return {blob:new Blob(['png']),bounds:area.bounds};
+  }});
+  f.click('weatherToggle');await f.flush();
+  assert.equal(f.e('weatherStamp').textContent,'Radar only');
+  assert.equal(f.e('weatherReadout').hidden,false);
+  const start=Number(f.e('weatherTime').value);
+  f.animate(500);await f.flush();
+  assert.equal(Number(f.e('weatherTime').value),start+300000);
+  f.click('weatherToggle');assert.equal(f.animationFrames.size,0);
+});
+
+test('late forecast data cannot restart the clock or change a paused observation',async()=>{
+  let resolve;
+  const f=fixture({forecast:()=>new Promise(r=>resolve=r)});
+  f.click('weatherToggle');await f.flush();
+  f.animate(400);f.click('weatherPlay');
+  const paused=f.e('weatherTime').value,actual=f.emitted.at(-1).time;
+  resolve([{time:actual+1200000,mode:'hour',key:'future'}]);await f.flush();
+  f.animate(1000);await f.flush();
+  assert.equal(f.e('weatherTime').value,paused);
+  assert.equal(f.emitted.at(-1).time,actual);
+  assert.equal(f.animationFrames.size,0);
+  f.click('weatherToggle');
+});
+test('crossing Now fades the two loaded overlays and releases the old image',async()=>{
+  const f=fixture(),fades=[];
+  f.ctx.window.matchMedia=()=>({matches:false});
+  const overlay=f.ctx.L.imageOverlay;
+  f.ctx.L.imageOverlay=(...args)=>{
+    const layer=overlay(...args);
+    layer.getElement=()=>({animate(keyframes){
+      const fade={layer,keyframes};fades.push(fade);return fade;
+    }});
+    return layer;
+  };
+  f.click('weatherToggle');await f.flush();
+  f.animate(1100);await f.flush();
+  assert.equal(f.emitted.at(-1).forecast,true);
+  assert.equal(fades.length,2);assert.equal(f.urls.size,2);
+  assert.equal(fades[0].keyframes.at(-1).opacity,0);
+  assert.equal(fades[1].keyframes[0].opacity,0);
+  fades[1].onfinish();
+  assert.equal(fades[0].layer.removed,true);assert.equal(f.urls.size,1);
+  assert.equal(fades[1].layer.removed,false);
+  f.click('weatherToggle');assert.equal(f.urls.size,0);
 });
 test('one timeline includes observed and forecast frames; seeking pauses and Now returns to observed',async()=>{
   const f=fixture();f.click('weatherToggle');await f.flush();
@@ -257,13 +306,26 @@ test('dragging past Now keeps progress under the finger and clamps at both ends'
   f.click('weatherToggle');
 });
 
-test('12h advances at a faster cadence with matching progress animation',async()=>{
-  const f=fixture();f.click('weatherToggle');await f.flush();f.click('weatherRange12');await f.flush();
-  f.run(500);await f.flush();
-  const start=Number(f.e('weatherTime').value),end=f.emitted.at(-1).time;
-  assert.ok(end>start);
-  f.animate(250);assert.equal(Number(f.e('weatherTime').value),(start+end)/2);
-  f.animate(250);assert.equal(Number(f.e('weatherTime').value),end);
+for(const [range,duration] of [[1,600],[12,100]])test(range+'h clock moves at the same rate through Now and local midnight',async()=>{
+  const midnight=new Date(2026,11,5).getTime(),sixMinutes=360000;
+  const f=fixture({},midnight);f.click('weatherToggle');await f.flush();
+  if(range===12){f.click('weatherRange12');await f.flush();}
+  const slider=f.e('weatherTime'),clock=f.e('weatherClock'),day=f.e('weatherDay');
+  slider.value=String(midnight-sixMinutes);slider.listeners.input();await f.flush();
+  const previousDay=day.textContent;
+  assert.equal(clock.textContent,'23:54');
+  f.click('weatherPlay');f.animate(duration);await f.flush();
+  assert.equal(Number(slider.value),midnight);
+  assert.equal(clock.textContent,'00:00');assert.notEqual(day.textContent,previousDay);
+  assert.equal(f.emitted.at(-1).forecast,false);
+  assert.equal(f.e('weatherScrubber').style['--weather-progress'],f.e('weatherPanel').style['--weather-now']);
+  f.animate(duration);await f.flush();
+  assert.equal(Number(slider.value),midnight+sixMinutes);
+  assert.equal(clock.textContent,'00:06');
+  assert.equal(slider.attrs['aria-valuetext'],day.textContent+' 00:06');
+  assert.equal(f.emitted.at(-1).forecast,true);
+  assert.equal(f.emitted.at(-1).time,midnight+(range===1?10:60)*60000);
+  f.click('weatherPlay');f.animate(1000);assert.equal(Number(slider.value),midnight+sixMinutes);
   f.click('weatherToggle');
 });
 
@@ -292,10 +354,10 @@ test('scrubbing preserves an exact knob position between available weather frame
 });
 test('automatic playback moves the knob continuously and touching it cancels that animation',async()=>{
   const f=fixture();f.click('weatherToggle');await f.flush();
-  f.run(1100);await f.flush(); // wrap to first observation
-  const start=Number(f.e('weatherTime').value);f.run(1100);await f.flush();
-  const end=f.emitted.at(-1).time;assert.ok(end>start);assert.equal(Number(f.e('weatherTime').value),start);
-  f.animate(550);const middle=Number(f.e('weatherTime').value);assert.ok(middle>start&&middle<end);
+  const start=Number(f.e('weatherTime').value);
+  f.animate(350);await f.flush();
+  const middle=Number(f.e('weatherTime').value);
+  assert.equal(middle,start+210000);assert.equal(f.emitted.at(-1).time,start);
   const slider=f.e('weatherTime'),clientX=50+300*(middle-slider.min)/(slider.max-slider.min);
   f.e('weatherScrubber').listeners.pointerdown({pointerId:1,clientX,button:0,preventDefault(){}});assert.equal(f.animationFrames.size,0);f.animate(550);
   assert.equal(Number(f.e('weatherTime').value),middle);assert.equal(f.e('weatherPlay').attrs['aria-pressed'],'false');f.click('weatherToggle');
